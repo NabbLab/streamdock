@@ -4,6 +4,7 @@ import os
 
 public enum HIDDeviceError: LocalizedError {
     case deviceNotFound
+    case ambiguousDevice
     case openFailed(IOReturn)
     case writeFailed(IOReturn)
     case invalidPosition(Int)
@@ -12,6 +13,8 @@ public enum HIDDeviceError: LocalizedError {
         switch self {
         case .deviceNotFound:
             "Stream Dock data interface is not connected."
+        case .ambiguousDevice:
+            "More than one Stream Dock data interface matches the selected model."
         case let .openFailed(code):
             "Could not open Stream Dock (IOKit \(code))."
         case let .writeFailed(code):
@@ -22,7 +25,39 @@ public enum HIDDeviceError: LocalizedError {
     }
 }
 
-public final class StreamDockHIDDevice: @unchecked Sendable {
+extension DeviceProfile.USB {
+    fileprivate var matching: [String: Int] {
+        [kIOHIDVendorIDKey as String: vendorID,
+         kIOHIDProductIDKey as String: productID,
+         kIOHIDPrimaryUsagePageKey as String: usagePage]
+    }
+
+    func accepts(collectionCount: Int, property: (String) -> Int?) -> Bool {
+        collectionCount == 1 && matching.allSatisfy { property($0.key) == $0.value }
+    }
+}
+
+protocol DeckDriver: AnyObject, Sendable {
+    var profile: DeviceProfile { get }
+    var isConnected: Bool { get }
+    func setButtonHandler(_ handler: StreamDockHIDDevice.ButtonHandler?)
+    func setRemovalHandler(_ handler: StreamDockHIDDevice.RemovalHandler?)
+    func connect() throws
+    func disconnect()
+    func initialize(brightness: Int) throws
+    func keepAlive() throws
+    func wake() throws
+    func sleepDisplay() throws
+    func setBrightness(_ value: Int) throws
+    func clearAll() throws
+    func setImage(position: Int, jpeg: Data) throws
+    func setLighting(_ color: DeckRGB) throws
+    func setLEDBrightness(_ percent: UInt8) throws
+    func resetLighting() throws
+}
+
+public final class StreamDockHIDDevice: DeckDriver, @unchecked Sendable {
+    let profile: DeviceProfile
     public typealias ButtonHandler = @Sendable (_ position: Int, _ isDown: Bool) -> Void
     public typealias RemovalHandler = @Sendable () -> Void
 
@@ -36,7 +71,10 @@ public final class StreamDockHIDDevice: @unchecked Sendable {
     private let callbackQueue = DispatchQueue(label: "com.streamdock.hid-input")
     private let logger = Logger(subsystem: "com.stevemurr.StreamDock", category: "HID")
 
-    public init() {
+    public convenience init() { self.init(profile: .m18) }
+
+    init(profile: DeviceProfile) {
+        self.profile = profile
         inputBuffer.initialize(repeating: 0, count: 512)
     }
 
@@ -73,26 +111,33 @@ public final class StreamDockHIDDevice: @unchecked Sendable {
         // a fresh manager/device graph for every connection instead of trying to
         // reactivate a device object that a previous session cancelled.
         let newManager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let matching: [String: Any] = [
-            kIOHIDVendorIDKey as String: StreamDockProtocol.vendorID,
-            kIOHIDProductIDKey as String: StreamDockProtocol.productID,
-            kIOHIDPrimaryUsagePageKey as String: StreamDockProtocol.usagePage,
-        ]
+        let matching = profile.usb.matching
         IOHIDManagerSetDeviceMatching(newManager, matching as CFDictionary)
         let managerResult = IOHIDManagerOpen(newManager, IOOptionBits(kIOHIDOptionsTypeNone))
         guard managerResult == kIOReturnSuccess else { throw HIDDeviceError.openFailed(managerResult) }
-        guard let devices = IOHIDManagerCopyDevices(newManager), CFSetGetCount(devices) > 0 else {
+        guard let devices = IOHIDManagerCopyDevices(newManager) else {
             IOHIDManagerClose(newManager, IOOptionBits(kIOHIDOptionsTypeNone))
             throw HIDDeviceError.deviceNotFound
         }
         let count = CFSetGetCount(devices)
-        var values = [UnsafeRawPointer?](repeating: nil, count: count)
-        CFSetGetValues(devices, &values)
-        guard let pointer = values.first ?? nil else {
+        guard count == 1 else {
+            IOHIDManagerClose(newManager, IOOptionBits(kIOHIDOptionsTypeNone))
+            throw count == 0 ? HIDDeviceError.deviceNotFound : HIDDeviceError.ambiguousDevice
+        }
+        var value: UnsafeRawPointer?
+        CFSetGetValues(devices, &value)
+        guard let pointer = value else {
             IOHIDManagerClose(newManager, IOOptionBits(kIOHIDOptionsTypeNone))
             throw HIDDeviceError.deviceNotFound
         }
         let selected = Unmanaged<IOHIDDevice>.fromOpaque(pointer).takeUnretainedValue()
+        // Verify the actual collection before allowing any output.
+        guard profile.usb.accepts(collectionCount: count, property: { key in
+            IOHIDDeviceGetProperty(selected, key as CFString) as? Int
+        }) else {
+            IOHIDManagerClose(newManager, IOOptionBits(kIOHIDOptionsTypeNone))
+            throw HIDDeviceError.deviceNotFound
+        }
         let result = IOHIDDeviceOpen(selected, IOOptionBits(kIOHIDOptionsTypeNone))
         guard result == kIOReturnSuccess else {
             IOHIDManagerClose(newManager, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -159,14 +204,26 @@ public final class StreamDockHIDDevice: @unchecked Sendable {
     public func keepAlive() throws { try sendSingle(StreamDockProtocol.keepAlive()) }
     public func wake() throws { try sendSingle(StreamDockProtocol.wake()) }
     public func sleepDisplay() throws { try sendSingle(StreamDockProtocol.sleep()) }
+    func setLighting(_ color: DeckRGB) throws {
+        guard profile.supportsColor else { return }
+        try sendSingle(StreamDockProtocol.lighting(color, count: profile.rgbCount))
+    }
+    func setLEDBrightness(_ percent: UInt8) throws {
+        guard profile.supportsLEDBrightness else { return }
+        try sendSingle(StreamDockProtocol.ledBrightness(percent))
+    }
+    func resetLighting() throws {
+        guard profile.supportsReset else { return }
+        try sendSingle(StreamDockProtocol.resetLighting())
+    }
     public func setBrightness(_ value: Int) throws { try sendSingle(StreamDockProtocol.brightness(value)) }
     public func clearAll() throws { try sendSingle(StreamDockProtocol.clear()) }
 
     public func setImage(position: Int, jpeg: Data) throws {
-        guard StreamDockProtocol.positionToSlot.indices.contains(position) else {
+        guard profile.displayPositions.contains(position) else {
             throw HIDDeviceError.invalidPosition(position)
         }
-        let slot = UInt8(StreamDockProtocol.positionToSlot[position])
+        let slot = profile.displayKeys[position].slot
         // Keep the whole image transaction under one lock. A background
         // keepalive inserted between BAT and its raw chunks corrupts the frame.
         try withOpenDevice { device in
@@ -179,10 +236,11 @@ public final class StreamDockHIDDevice: @unchecked Sendable {
         }
     }
 
-    fileprivate func receive(_ bytes: UnsafePointer<UInt8>, length: Int) {
-        guard let event = StreamDockProtocol.parseButtonReport(Data(bytes: bytes, count: length)) else { return }
+    fileprivate func receive(_ bytes: UnsafePointer<UInt8>, length: Int, sender: UnsafeMutableRawPointer) {
+        guard let event = StreamDockProtocol.parseButtonReport(Data(bytes: bytes, count: length), profile: profile) else { return }
         ioLock.lock()
-        let handler = buttonHandler
+        let current = device.map { Unmanaged.passUnretained($0).toOpaque() == sender } ?? false
+        let handler = current ? buttonHandler : nil
         ioLock.unlock()
         handler?(event.position, event.isDown)
     }
@@ -228,10 +286,10 @@ public final class StreamDockHIDDevice: @unchecked Sendable {
 }
 
 private let streamDockInputCallback: IOHIDReportCallback = {
-    context, _, _, _, _, report, reportLength in
-    guard let context else { return }
+    context, _, sender, _, _, report, reportLength in
+    guard let context, let sender else { return }
     let owner = Unmanaged<StreamDockHIDDevice>.fromOpaque(context).takeUnretainedValue()
-    owner.receive(report, length: reportLength)
+    owner.receive(report, length: reportLength, sender: sender)
 }
 
 private let streamDockRemovalCallback: IOHIDCallback = { context, result, sender in

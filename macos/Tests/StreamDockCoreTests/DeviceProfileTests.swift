@@ -1,0 +1,155 @@
+import AppKit
+import IOKit.hid
+import XCTest
+import Yams
+@testable import StreamDockCore
+
+// Only keepAlive runs off the main actor and it touches no mutable state.
+private final class RecordingDriver: DeckDriver, @unchecked Sendable {
+    let profile: DeviceProfile
+    var isConnected = false
+    var connections = 0
+    var output = [String]()
+    var images = [Int: Data]()
+    var removal: StreamDockHIDDevice.RemovalHandler?
+
+    init(_ profile: DeviceProfile) { self.profile = profile }
+    func setButtonHandler(_ handler: StreamDockHIDDevice.ButtonHandler?) {}
+    func setRemovalHandler(_ handler: StreamDockHIDDevice.RemovalHandler?) { removal = handler }
+    func connect() { connections += 1; isConnected = true }
+    func disconnect() { isConnected = false }
+    func initialize(brightness: Int) { output.append("initialize") }
+    func keepAlive() {}
+    func wake() { output.append("wake") }
+    func sleepDisplay() { output.append("sleep") }
+    func setBrightness(_ value: Int) { output.append("display") }
+    func clearAll() { output.append("clear") }
+    func setImage(position: Int, jpeg: Data) { images[position] = jpeg }
+    func setLighting(_ color: DeckRGB) { output.append("color") }
+    func setLEDBrightness(_ percent: UInt8) { output.append("brightness") }
+    func resetLighting() { output.append("reset") }
+}
+
+final class DeviceProfileTests: XCTestCase {
+    func testOnlyOneExactVendorCollectionIsAccepted() {
+        let usb = DeviceProfile.m18.usb
+        let fields = [kIOHIDVendorIDKey as String: 0x5548,
+                      kIOHIDProductIDKey as String: 0x1000,
+                      kIOHIDPrimaryUsagePageKey as String: 0xFFA0]
+        for count in 0...2 {
+            XCTAssertEqual(usb.accepts(collectionCount: count) { fields[$0] }, count == 1)
+        }
+        for key in fields.keys {
+            XCTAssertFalse(usb.accepts(collectionCount: 1) { $0 == key ? nil : fields[$0] })
+            XCTAssertFalse(usb.accepts(collectionCount: 1) { $0 == key ? 1 : fields[$0] })
+        }
+        XCTAssertTrue(WebDeckState(activePage: "", pages: [], profile: nil).positions.isEmpty)
+        XCTAssertEqual(WebDeckState(activePage: "", pages: []).positions, Array(0..<15))
+    }
+
+    func testLegacyPositionsAndSelectionRoundTrip() throws {
+        var layout = try YAMLDecoder().decode(DeckConfiguration.self, from: """
+        settings: {brightness: 37, lighting: '#102030'}
+        pages:
+          - name: Home
+            keys: [\( (0..<18).map { "{position: \($0)}" }.joined(separator: ", ") )]
+        """)
+        XCTAssertEqual(layout.settings.profile?.id, DeviceProfile.m18.id)
+        XCTAssertEqual(layout.pages[0].keys.map(\.position), Array(0..<18))
+        for id in ["foreign", "", DeviceProfile.m18.id] {
+            layout.settings.deviceModel = id
+            let saved = try YAMLEncoder().encode(layout)
+            let restored = try YAMLDecoder().decode(DeckConfiguration.self, from: saved)
+            XCTAssertEqual(restored.settings.deviceModel, id)
+            XCTAssertEqual(restored.settings.profile != nil, id == DeviceProfile.m18.id)
+            XCTAssertEqual(restored.pages[0].keys.map(\.position), Array(0..<18))
+            XCTAssertEqual(restored.settings.lighting, .solid(DeckRGB(16, 32, 48)))
+            XCTAssertEqual(restored.settings.brightness, 37)
+        }
+    }
+
+    @MainActor
+    func testUnknownNeverConnectsAndOldRemovalCannotDisconnectNewSession() async throws {
+        let driver = RecordingDriver(.m18)
+        let runtime = DeckRuntimeController(driver: driver)
+        defer { runtime.stop() }
+        var layout = DeckConfiguration()
+        layout.settings.clearOnExit = true
+        layout.settings.deviceModel = "foreign"
+        runtime.start(configuration: layout)
+        runtime.update(configuration: layout)
+        try runtime.renderActivePage()
+        XCTAssertEqual(driver.connections, 0)
+        XCTAssertTrue(driver.output.isEmpty)
+        layout.settings.deviceModel = DeviceProfile.m18.id
+        runtime.update(configuration: layout)
+        let stale = try XCTUnwrap(driver.removal)
+        XCTAssertTrue(driver.isConnected)
+        driver.output.removeAll()
+        layout.settings.deviceModel = "foreign"
+        runtime.update(configuration: layout)
+        XCTAssertFalse(driver.isConnected)
+        XCTAssertTrue(driver.output.isEmpty)
+        layout.settings.deviceModel = DeviceProfile.m18.id
+        runtime.update(configuration: layout)
+        stale()
+        await Task.yield()
+        XCTAssertEqual(driver.connections, 2)
+        XCTAssertTrue(driver.isConnected)
+    }
+
+    @MainActor
+    func testLCDOnly() async throws {
+        let lcd = DeviceProfile(id: "fixture", name: "Fixture", usb: DeviceProfile.m18.usb,
+                                columns: 1, keyPixelSize: 80, displayKeys: [.init(reportID: 42, slot: 9)],
+                                controls: [], rgbCount: 0, supportsReset: false, supportsLEDBrightness: false)
+        XCTAssertEqual(DeviceProfile.supported.map(\.id), [DeviceProfile.m18.id])
+        XCTAssertNil(lcd.fallback(at: 15, binding: nil))
+        var report = Data([65, 67, 75, 0, 0, 0, 0, 0, 0, 42, 1])
+        XCTAssertEqual(StreamDockProtocol.parseButtonReport(report, profile: lcd)?.position, 0)
+        for id: UInt8 in [1, 0x25, 0x30, 0x31] {
+            report[9] = id
+            XCTAssertNil(StreamDockProtocol.parseButtonReport(report, profile: lcd))
+        }
+        let driver = RecordingDriver(lcd)
+        let m18 = RecordingDriver(.m18)
+        let runtime = DeckRuntimeController(driver: m18) { id in
+            switch id {
+            case lcd.id: driver
+            case m18.profile.id: m18
+            default: nil
+            }
+        }
+        defer { runtime.stop() }
+        var layout = DeckConfiguration()
+        layout.pages[0].keys = [0, 1, 15].map { KeyConfiguration(position: $0) }
+        layout.settings.lighting = .solid(.black)
+        runtime.start(configuration: layout)
+        XCTAssertTrue(m18.isConnected)
+        layout.settings.deviceModel = lcd.id
+        runtime.update(configuration: layout)
+        XCTAssertFalse(m18.isConnected)
+        XCTAssertTrue(driver.isConnected)
+        layout.settings.lighting = .deviceDefault
+        runtime.update(configuration: layout)
+        runtime.sleepDeck()
+        XCTAssertEqual(driver.output, ["initialize", "clear", "display", "clear", "sleep"])
+        XCTAssertEqual(Array(driver.images.keys), [0])
+        let image = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(driver.images[0])))
+        XCTAssertEqual(image.pixelsWide, 80)
+        XCTAssertEqual(image.pixelsHigh, 80)
+        let web = WebDeckState(activePage: "", pages: [], profile: lcd)
+        XCTAssertEqual(web.positions, [0])
+        XCTAssertEqual(web.columns, 1)
+    }
+
+    func testM18ImageHeaderAndRefresh() {
+        func padded(_ bytes: [UInt8]) -> Data {
+            Data(bytes + Array(repeating: 0, count: 1025 - bytes.count))
+        }
+        let prefix: [UInt8] = [0, 67, 82, 84, 0, 0]
+        XCTAssertEqual(StreamDockProtocol.beginImage(slot: DeviceProfile.m18.displayKeys[0].slot, byteCount: 0x1234),
+                       padded(prefix + [66, 65, 84, 0, 0, 0x12, 0x34, 11]))
+        XCTAssertEqual(StreamDockProtocol.refresh(), padded(prefix + [83, 84, 80]))
+    }
+}

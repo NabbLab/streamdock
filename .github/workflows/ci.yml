@@ -1,39 +1,36 @@
-name: ci
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
-    runs-on: macos-latest
+    name: macOS build and tests
+    runs-on: macos-26
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install hidapi (native lib)
-        run: brew install hidapi
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-
-      - name: Sync
-        run: uv sync --group dev
-
-      - name: Lint
-        run: uv run ruff check .
-
-      - name: Test
-        run: uv run pytest -q
-
-      - name: Build native macOS app
-        working-directory: macos
-        run: swift build --target StreamDockApp
-
-      - name: Test native core
-        working-directory: macos
-        run: swift test
-
-      - name: Run native integration checks
-        working-directory: macos
-        run: swift run StreamDockCoreChecks
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.16'
+          enable-cache: false
+      - name: Python lint and tests
+        run: |
+          uv sync --locked --group dev --python 3.12
+          uv run --locked ruff check .
+          uv run --locked pytest -q
+      - name: Swift tests and integration checks
+        run: |
+          xcodebuild -version
+          swift test --package-path macos --disable-automatic-resolution
+          swift run --package-path macos --disable-automatic-resolution StreamDockCoreChecks
+      - name: Build and package the Release app
+        run: bash scripts/package-macos-candidate.sh "$RUNNER_TEMP/streamdock-candidate"

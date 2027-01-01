@@ -18,6 +18,25 @@ struct ContentView: View {
                 .background(.yellow.opacity(0.12))
                 Divider()
             }
+            HStack(spacing: 12) {
+                DeviceStatusPill(status: model.deviceStatus)
+                Spacer()
+                Toggle("Button press indicator", isOn: $model.configuration.settings.pressFlash)
+                    .help("Briefly outline LCD key presses in green on all pages")
+                    .disabled(model.isHardwareDiagnostic)
+                Label(model.isDirty ? "Unsaved changes" : "No unsaved changes",
+                      systemImage: model.isDirty ? "circle.fill" : "checkmark.circle")
+                    .foregroundStyle(model.isDirty ? Color.orange : Color.secondary)
+                    .fixedSize()
+                Button("Discard Changes") { model.discardChanges() }
+                    .disabled(!model.isDirty)
+                Button("Save") { model.save() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut("s")
+                    .disabled(!model.isDirty || model.isHardwareDiagnostic)
+            }
+            .padding(10)
+            Divider()
             NavigationSplitView {
                 PageSidebar()
                     .navigationSplitViewColumnWidth(min: 180, ideal: 220)
@@ -30,22 +49,15 @@ struct ContentView: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .status) {
-                DeviceStatusPill(status: model.deviceStatus)
-            }
-            ToolbarItemGroup {
+            if !model.isLocalTrial {
                 Button("Secrets", systemImage: "key.horizontal") {
                     model.isShowingSecrets = true
                 }
                 .help("Manage encrypted environment secrets")
-                Button("Save", systemImage: "square.and.arrow.down") { model.save() }
-                    .keyboardShortcut("s")
-                    .disabled(!model.isDirty)
             }
         }
         .sheet(isPresented: $model.isShowingSecrets) {
-            SecretsView()
-                .environmentObject(model)
+            if !model.isLocalTrial { SecretsView().environmentObject(model) }
         }
         .onAppear {
             // UI tests synthesize real mouse drags, which miss when the saved
@@ -102,7 +114,7 @@ struct DeviceStatusPill: View {
 
     private var tint: Color {
         let lowered = status.lowercased()
-        if lowered.contains("connected") { return .green }
+        if lowered.hasPrefix("connected") { return .green }
         if lowered.contains("asleep") { return .blue }
         if lowered.contains("not connected") || lowered.contains("retry")
             || lowered.contains("starting") { return .orange }
@@ -113,21 +125,39 @@ struct DeviceStatusPill: View {
 
 private struct PageSidebar: View {
     @EnvironmentObject private var model: AppModel
+    @State private var renaming: DeckPage?
+    @State private var deleting: DeckPage?
 
     var body: some View {
         VStack(spacing: 0) {
             List(model.configuration.pages, selection: $model.selectedPageID) { page in
                 Label(page.name, systemImage: "square.grid.3x2")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                     .tag(page.id)
+                    .contextMenu {
+                        Button("Rename Page…") { renaming = page }
+                        Button("Delete Page…", role: .destructive) { deleting = page }
+                            .disabled(model.configuration.pages.count <= 1)
+                    }
             }
             HStack {
                 Button(action: model.addPage) { Image(systemName: "plus") }
-                Button(action: model.deleteSelectedPage) { Image(systemName: "minus") }
-                    .disabled(model.configuration.pages.count <= 1)
                 Spacer()
             }
             .buttonStyle(.borderless)
             .padding(10)
+        }
+        .sheet(item: $renaming) { page in
+            RenamePageDialog(pageID: page.id, name: page.name)
+        }
+        .alert("Delete page?", isPresented: Binding(get: { deleting != nil }, set: {
+            if !$0 { deleting = nil }
+        }), presenting: deleting) { page in
+            Button("Delete Page", role: .destructive) { model.deletePage(id: page.id) }
+            Button("Cancel", role: .cancel) {}
+        } message: { page in
+            Text("This removes “\(page.name)” and its assignments when you save. Buttons that go to this page will no longer find it.")
         }
     }
 }
@@ -136,38 +166,145 @@ private struct DeckEditorView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        VStack(spacing: 22) {
-            HStack {
-                TextField(
-                    "Page Name",
-                    text: Binding(
-                        get: { model.selectedPage?.name ?? "" },
-                        set: model.updateSelectedPageName
+        ScrollView {
+            VStack(spacing: 18) {
+                HStack {
+                    Text(model.selectedPage?.name ?? "")
+                        .font(.title2.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    if let profile = model.profile {
+                        Text("\((profile.displayPositions.count + profile.columns - 1) / profile.columns) × \(profile.columns)")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if !model.isHardwareDiagnostic {
+                    Picker("Device Model", selection: $model.configuration.settings.deviceModel) {
+                        if model.profile == nil {
+                            Text("Unsupported · Choose a model").tag(model.configuration.settings.deviceModel)
+                        }
+                        ForEach(DeviceProfile.supported) { Text($0.name).tag($0.id) }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onChange(of: model.configuration.settings.deviceModel) { model.selectedPosition = nil }
+                }
+                if let profile = model.profile {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: profile.columns), spacing: 14) {
+                        ForEach(profile.displayPositions, id: \.self) { position in
+                            DeckKeySlot(position: position)
+                        }
+                    }
+                    .padding(20)
+                    .background(
+                        RoundedRectangle(cornerRadius: 22)
+                            .fill(Color(nsColor: .black).opacity(0.55))
+                            .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
                     )
-                )
-                .font(.title2.weight(.semibold))
-                .textFieldStyle(.plain)
-                Spacer()
-                Text("3 × 5")
-                    .foregroundStyle(.secondary)
-            }
-
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 5), spacing: 14) {
-                ForEach(0..<15, id: \.self) { position in
-                    DeckKeySlot(position: position)
+                    if !profile.controls.isEmpty { BottomButtonRow(profile: profile) }
+                    if profile.supportsColor || profile.supportsReset || profile.supportsLEDBrightness {
+                        Divider()
+                        LightingEditor(profile: profile, settings: $model.configuration.settings)
+                            .disabled(model.isHardwareDiagnostic)
+                    }
+                } else {
+                    Text("Choose a supported device model and save to connect. Your layout is preserved.")
                 }
             }
-            .padding(20)
-            .background(
-                RoundedRectangle(cornerRadius: 22)
-                    .fill(Color(nsColor: .black).opacity(0.55))
-                    .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-            )
-            Spacer()
+            .padding(24)
         }
-        .padding(24)
         .background(Color(nsColor: .windowBackgroundColor))
     }
+}
+
+private struct RenamePageDialog: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let pageID: UUID
+    @State var name: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let error = model.configuration.renameError(pageID: pageID, to: name)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Rename Page").font(.headline)
+            TextField("Page name", text: $name)
+                .focused($focused)
+                .onAppear { focused = true }
+            if let error { Text(error).foregroundStyle(.secondary) }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Rename") {
+                    model.configuration.renamePage(id: pageID, to: name)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(error != nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+    }
+}
+
+private struct BottomButtonRow: View {
+    let profile: DeviceProfile
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            ForEach(profile.controls, id: \.position) { button in
+                let selected = model.selectedPosition == button.position
+                let assignment = assignmentLabel(for: button)
+                Button {
+                    model.select(position: button.position)
+                } label: {
+                    VStack(spacing: 6) {
+                        Text(button.title).font(.caption.weight(.semibold))
+                        Image(systemName: button.symbol)
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(width: 46, height: 46)
+                            .background {
+                                Circle().fill(selected ? Color.accentColor.opacity(0.16)
+                                              : Color(nsColor: .controlBackgroundColor))
+                            }
+                            .overlay {
+                                Circle().strokeBorder(selected ? Color.accentColor
+                                                      : Color.primary.opacity(0.25),
+                                                      lineWidth: selected ? 2.5 : 1)
+                            }
+                        Text(assignment)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2, reservesSpace: true)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(button.title) hardware button")
+                .accessibilityValue(assignment)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("deck-slot-\(button.position)")
+            }
+        }
+        .frame(maxWidth: 390)
+    }
+
+    private func assignmentLabel(for button: DeviceProfile.Control) -> String {
+        guard let key = model.key(at: button.position) else { return button.assignment }
+        switch key.trigger {
+        case let .native(action): return action.title
+        case .switchPage("prev"): return "Previous Page"
+        case .switchPage("first"): return "First Page"
+        case .switchPage("next"): return "Next Page"
+        case let .switchPage(target) where !target.isEmpty: return "Go to \(target)"
+        default: return key.trigger.kind.displayName
+        }
+    }
+
 }
 
 /// One slot in the deck editor grid. Tap selects the slot; occupied key faces
@@ -276,11 +413,20 @@ struct KeyFaceView: View {
                 .shadow(color: .black.opacity(0.25), radius: 5, y: 3)
             if let key {
                 VStack(spacing: 6) {
-                    Image(systemName: symbol(for: key.icon))
-                        .font(.system(size: 25, weight: .medium))
-                    Text(key.label.isEmpty ? "Key \(position + 1)" : key.label)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+                    if let symbol = KeyIcon.editorSymbol(for: key) {
+                        Image(systemName: symbol)
+                            .font(.system(size: 25, weight: symbol == "minus" ? .light : .medium))
+                            .frame(height: 30)
+                    }
+                    let lines = KeyLabelLayout.lines(for: key.label.isEmpty ? "Key \(position + 1)" : key.label)
+                    VStack(spacing: 0) {
+                        ForEach(lines.indices, id: \.self) { index in
+                            Text(lines[index])
+                                .font(.system(size: KeyLabelLayout.fontSize, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                    }
                 }
                 .foregroundStyle(.white)
                 .padding(8)
@@ -312,23 +458,6 @@ struct KeyFaceView: View {
         guard let key else { return Color(hex: "#20242b") }
         return Color(hex: isActive ? (key.activeColor ?? key.color) : key.color)
     }
-
-    private func symbol(for icon: String?) -> String {
-        switch icon {
-        case "play": "play.fill"
-        case "monitor": "display"
-        case "gear": "gearshape.fill"
-        case "lock": "lock.fill"
-        case "moon": "moon.fill"
-        case "plus": "plus"
-        case "minus": "minus"
-        case "power": "power"
-        case "refresh": "arrow.clockwise"
-        case "sun", "brightness": "sun.max.fill"
-        case "cycle": "arrow.triangle.2.circlepath"
-        default: "circle.fill"
-        }
-    }
 }
 
 private extension Color {
@@ -340,5 +469,91 @@ private extension Color {
             green: Double((number >> 8) & 0xff) / 255,
             blue: Double(number & 0xff) / 255
         )
+    }
+}
+
+private struct LightingEditor: View {
+    let profile: DeviceProfile
+    @Binding var settings: DeckSettings
+    private var lighting: DeckLighting { settings.lighting }
+    private enum Mode { case unchanged, deviceDefault, off, solid }
+
+    private var supportsCurrentMode: Bool {
+        switch lighting {
+        case .unchanged: true
+        case .deviceDefault: profile.supportsReset
+        case .off, .solid: profile.supportsColor
+        }
+    }
+
+    private var mode: Binding<Mode> {
+        Binding(get: {
+            guard supportsCurrentMode else { return .unchanged }
+            switch lighting {
+            case .unchanged: return .unchanged
+            case .deviceDefault: return .deviceDefault
+            case .off: return .off
+            case .solid: return .solid
+            }
+        }, set: { value in
+            switch value {
+            case .unchanged: settings.lighting = .unchanged
+            case .deviceDefault: settings.lighting = .deviceDefault
+            case .off: settings.lighting = .off
+            case .solid: settings.selectSolidLighting()
+            }
+        })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if profile.supportsColor || profile.supportsReset {
+                HStack {
+                    Picker("Device lighting", selection: mode) {
+                        if !supportsCurrentMode {
+                            Text("Saved mode unavailable").tag(Mode.unchanged)
+                        } else if lighting == .unchanged {
+                            Text("Not Set").tag(Mode.unchanged)
+                        }
+                        if profile.supportsReset { Text("Device Default").tag(Mode.deviceDefault) }
+                        if profile.supportsColor {
+                            Text("Off").tag(Mode.off)
+                            Text("Solid").tag(Mode.solid)
+                        }
+                    }
+                    if profile.supportsColor, case let .solid(rgb) = lighting {
+                        ColorPicker("RGB", selection: Binding(get: {
+                            Color(.sRGB, red: Double(rgb.red) / 255, green: Double(rgb.green) / 255,
+                                  blue: Double(rgb.blue) / 255)
+                        }, set: { color in
+                            guard case .solid = lighting, let converted = NSColor(color).usingColorSpace(.sRGB) else { return }
+                            func byte(_ value: CGFloat) -> UInt8 {
+                                UInt8((min(1, max(0, value)) * 255).rounded())
+                            }
+                            settings.lighting = .solid(DeckRGB(byte(converted.redComponent), byte(converted.greenComponent),
+                                                               byte(converted.blueComponent)))
+                        }), supportsOpacity: false)
+                    }
+                }
+            }
+            if profile.supportsLEDBrightness {
+                HStack(spacing: 10) {
+                    let percent = settings.effectiveLEDBrightness
+                    Text("LED brightness").accessibilityHidden(true)
+                    Slider(value: Binding(get: { Double(settings.effectiveLEDBrightness) },
+                                          set: { settings.ledBrightness = Int($0.rounded()) }),
+                           in: 0...100)
+                        .labelsHidden()
+                        .frame(width: 136)
+                        .accessibilityLabel("LED brightness")
+                        .accessibilityValue("\(percent)%")
+                    Text("\(percent)%")
+                        .monospacedDigit()
+                        .frame(minWidth: 34, alignment: .trailing)
+                        .accessibilityHidden(true)
+                }
+                .disabled(!supportsCurrentMode || lighting == .unchanged || lighting == .off)
+            }
+        }
     }
 }

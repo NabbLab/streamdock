@@ -4,6 +4,8 @@ The native macOS 14+ application is the primary StreamDock editor and runtime.
 It is a SwiftUI application with a reusable `StreamDockCore` package containing
 configuration migration, action execution, key rendering, and the IOHID driver.
 
+The [workspace-local trial](../docs/m18-phase-2.md#launch-at-login-and-rollback) offers **Launch at Login** in the menu bar, off by default. Closing the editor keeps physical keys active even while locked. Use **Open Editor** to return or **Quit** to stop. When enabled on macOS 15+, Finder may also launch in the background. Turn login off before removing the trial.
+
 ## Open and run
 
 1. Install the full Xcode application.
@@ -15,7 +17,10 @@ Arbitrary user-authored Python and shell execution, user-selected scripts, and
 direct HID access are core product features and are not compatible with a normal
 Mac App Store sandbox.
 
-The app imports the first existing configuration it finds under
+An ordinary launch does not acquire the device or start executable actions.
+Only explicitly enabled legacy live mode in a confirmed unlocked session
+uses the following import path; it is not a supported first-run workflow.
+In that mode, the app imports the first existing configuration it finds under
 `~/.config/streamdock/`, then writes its versioned native configuration to:
 
 ```text
@@ -27,8 +32,8 @@ The app imports the first existing configuration it finds under
 The three screenless buttons under the screen (key ids `0x25`/`0x30`/`0x31`,
 positions 15/16/17) are bound to paging by default: **left = previous page,
 middle = first page, right = next page**. A key configured at one of those
-positions in the YAML overrides the built-in binding; the editor grid only
-shows the 15 LCD keys.
+positions overrides the built-in binding. In the M18 profile, the editor shows
+the LCD grid and a separate row for the screenless controls.
 
 ## Phone controls
 
@@ -68,3 +73,12 @@ swift run StreamDockCoreChecks
 
 The XCTest suite under `Tests/` is available when the project is built with a
 full Xcode installation.
+
+### M18 development candidate
+
+See the [M18 developer notes](../docs/m18-phase-2.md) for the profile contract,
+isolated test modes, and hardware validation limits.
+
+System Volume Control supports `mute`, `volumeUp` and `volumeDown`. Mute uses default-output readback. Only these native actions support per-key locked opt-in, off by default. Legacy native `light` and `fan` decode to No Action.
+
+Run Shortcut requires a confirmed unlocked session and a physical press. Use Refresh Shortcuts in the inspector, select a unique name and save. Save keeps the UUID in local UserDefaults and only an opaque token in YAML. Refresh after restarting to enable saved selections. Other Macs require local selection. Duplicate names are unavailable until renamed and refreshed.

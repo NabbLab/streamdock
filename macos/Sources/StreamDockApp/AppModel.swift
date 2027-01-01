@@ -27,7 +27,11 @@ final class AppModel: ObservableObject {
     @Published var configuration: DeckConfiguration
     @Published var selectedPageID: UUID?
     @Published var selectedPosition: Int?
-    @Published var isDirty = false
+    // Keep resolved Shortcut IDs, which are absent from the serialized layout.
+    @Published private var savedConfiguration = DeckConfiguration()
+    var profile: DeviceProfile? { configuration.settings.profile }
+    var isDirty: Bool { configuration != savedConfiguration }
+
     @Published var executionResult: ExecutionResult?
     @Published var executionError: String?
     /// Keys with an execution in flight, whatever started it: the inspector's
@@ -36,9 +40,7 @@ final class AppModel: ObservableObject {
     /// `alreadyRunning` error never reaches the UI as an alert.
     @Published private(set) var runningKeyIDs: Set<UUID> = []
     @Published var deviceStatus = "Native device runtime starting"
-    @Published var legacyAgentInstalled = FileManager.default.fileExists(
-        atPath: NSString(string: "~/Library/LaunchAgents/com.streamdock.run.plist").expandingTildeInPath
-    )
+    @Published var legacyAgentInstalled = false
     @Published var secrets: [SecretItem] = []
     @Published var isShowingSecrets = false
     @Published var secretsError: String?
@@ -47,9 +49,15 @@ final class AppModel: ObservableObject {
 
     let configurationURL: URL
     private let store = ConfigurationStore()
-    private let executor = ActionExecutor()
+    private let executor: ActionExecutor
     private let runtime = DeckRuntimeController()
-    private let secretsStore = SecretsStore()
+    let isHardwareDiagnostic: Bool
+    let isShortcutPreview: Bool
+    let isLive: Bool
+    let isLocalTrial: Bool
+    let isBackgroundTrial: Bool
+    var trialReady: Bool { isLocalTrial && !isHardwareDiagnostic }
+    private lazy var secretsStore = SecretsStore()
     private var controlServer: ControlServer?
     private var webControlServer: WebControlServer?
     private var importedFrom: URL?
@@ -62,7 +70,96 @@ final class AppModel: ObservableObject {
         // that touches shared machine state (HID device, control socket,
         // Keychain-backed secrets) so runs are hermetic and prompt-free.
         let environment = ProcessInfo.processInfo.environment
+        #if DEBUG
+        isShortcutPreview = environment["STREAMDOCK_SHORTCUT_PREVIEW"] == "1"
+        #else
+        isShortcutPreview = false
+        #endif
+        let login = TrialLogin.startup(environment)
+        isBackgroundTrial = login != nil
+        isLocalTrial = login != nil || !isShortcutPreview && environment["STREAMDOCK_LOCAL_TRIAL"] == "1"
+        if isShortcutPreview {
+            isHardwareDiagnostic = true
+            isLive = false
+            executor = ActionExecutor(baseEnvironment: [:])
+            configurationURL = URL(fileURLWithPath: "/dev/null")
+            configuration = .init()
+            deviceStatus = "Shortcut preview · no device or actions"
+            return
+        }
+        if isLocalTrial {
+            isLive = false
+            executor = ActionExecutor(baseEnvironment: [:])
+            guard DeckSession.current(localTrial: true) == .trialConsole,
+                  let file = LocalTrial.workspace,
+                  var fixture = try? file.load(environment: login ?? environment) else {
+                isHardwareDiagnostic = true
+                configurationURL = URL(fileURLWithPath: "/dev/null")
+                configuration = .init()
+                savedConfiguration = configuration
+                deviceStatus = "Trial stopped. Check console login and missing or invalid workspace YAML. Repair and relaunch."
+                return
+            }
+            isHardwareDiagnostic = false
+            let url = file.url
+            configurationURL = url
+            if fixture.settings.resourceRoot == nil {
+                fixture.settings.resourceRoot = url.deletingLastPathComponent().path
+            }
+            configuration = ShortcutBindings(layout: url).restore(fixture)
+            savedConfiguration = configuration
+            selectedPageID = configuration.pages.first?.id
+            runtime.onStatusChange = { [weak self] status in self?.deviceStatus = status }
+            runtime.start(configuration: configuration, localTrial: true)
+            ShortcutLibrary.localTrial.prepareSavedBindings(in: configuration)
+            observeTermination()
+            return
+        }
+        legacyAgentInstalled = FileManager.default.fileExists(
+            atPath: NSString(string: "~/Library/LaunchAgents/com.streamdock.run.plist").expandingTildeInPath
+        )
         let isUITesting = environment["STREAMDOCK_UI_TESTING"] == "1"
+        let requestedLive = environment["STREAMDOCK_ENABLE_LIVE"] == "1"
+            && environment["STREAMDOCK_HARDWARE_DIAGNOSTIC"] == nil
+        let liveCanStart = requestedLive && DeckSession.current() == .unlocked
+        isHardwareDiagnostic = !isUITesting && (
+            !liveCanStart
+        )
+        isLive = !isHardwareDiagnostic && !isUITesting
+        if !isLive {
+            executor = ActionExecutor(baseEnvironment: [:])
+        } else {
+            executor = ActionExecutor()
+        }
+        if isHardwareDiagnostic {
+            let path = environment["STREAMDOCK_CONFIG_PATH"] ?? ""
+            configurationURL = URL(fileURLWithPath: path.isEmpty ? "/dev/null" : path)
+            configuration = .init()
+            savedConfiguration = configuration
+            if requestedLive {
+                deviceStatus = "Live mode blocked: unlocked session not confirmed"
+                return
+            }
+            deviceStatus = "Diagnostic fixture rejected; HID not started"
+            guard environment["STREAMDOCK_HARDWARE_DIAGNOSTIC"] == "1", path.hasPrefix("/"),
+                  let fixture = try? store.load(from: configurationURL),
+                  fixture.settings.environmentFile == nil,
+                  !fixture.settings.webServerEnabled,
+                  fixture.settings.screenOffAfterSeconds == nil,
+                  !fixture.settings.clearOnExit,
+                  fixture.settings.resourceRoot == configurationURL.deletingLastPathComponent().path,
+                  fixture.pages.count == 1, let page = fixture.pages.first,
+                  page.keys.count == 1, let key = page.keys.first,
+                  key.position == 0, key.trigger == .none, key.image == "diagnostic.png"
+            else { return }
+            configuration = fixture
+            savedConfiguration = configuration
+            selectedPageID = page.id
+            runtime.onStatusChange = { [weak self] status in self?.deviceStatus = status }
+            runtime.start(configuration: configuration, hardwareDiagnostic: true)
+            observeTermination()
+            return
+        }
         if let overridePath = environment["STREAMDOCK_CONFIG_PATH"], !overridePath.isEmpty {
             configurationURL = URL(fileURLWithPath: overridePath)
             do {
@@ -84,17 +181,25 @@ final class AppModel: ObservableObject {
         }
         selectedPageID = configuration.pages.first?.id
         configureEnvironmentFile()
+        if !isUITesting && (importedFrom == nil || importedFrom == configurationURL) {
+            configuration = ShortcutBindings(layout: configurationURL).restore(configuration)
+        }
+        savedConfiguration = configuration
         guard !isUITesting else { return }
         executor.cleanupStaleManagedProcesses()
         loadSecrets()
         runtime.onStatusChange = { [weak self] status in self?.deviceStatus = status }
         runtime.onExecutableAction = { [weak self] key in
             // Hardware presses start a fresh chain: children see depth 1.
-            self?.runHardwareAction(key, pageName: self?.runtime.activePageName, depth: 0)
+            self?.runAction(key, pageName: self?.runtime.activePageName, origin: .physical, depth: 0)
         }
         runtime.start(configuration: configuration)
         setUpControlServer()
         configureWebControlServer()
+        observeTermination()
+    }
+
+    private func observeTermination() {
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -137,13 +242,14 @@ final class AppModel: ObservableObject {
             } else {
                 return
             }
-            isDirty = true
         }
     }
 
     func select(position: Int) {
         selectedPosition = position
-        if selectedKey == nil { selectedKey = KeyConfiguration(position: position) }
+        if selectedKey == nil, profile?.control(at: position) == nil {
+            selectedKey = KeyConfiguration(position: position)
+        }
     }
 
     func key(at position: Int) -> KeyConfiguration? {
@@ -163,16 +269,16 @@ final class AppModel: ObservableObject {
         configuration.pages.append(page)
         selectedPageID = page.id
         selectedPosition = nil
-        isDirty = true
     }
 
-    func deleteSelectedPage() {
-        guard configuration.pages.count > 1, let selectedPageID,
-              let index = configuration.pages.firstIndex(where: { $0.id == selectedPageID }) else { return }
+    func deletePage(id: UUID) {
+        guard configuration.pages.count > 1,
+              let index = configuration.pages.firstIndex(where: { $0.id == id }) else { return }
         configuration.pages.remove(at: index)
-        self.selectedPageID = configuration.pages[min(index, configuration.pages.count - 1)].id
-        selectedPosition = nil
-        isDirty = true
+        if selectedPageID == id {
+            selectedPageID = configuration.pages[min(index, configuration.pages.count - 1)].id
+            selectedPosition = nil
+        }
     }
 
     /// Moves (or swaps) keys on the selected page in response to a drag in the
@@ -184,11 +290,10 @@ final class AppModel: ObservableObject {
         else { return }
         let before = configuration.pages[pageIndex]
         var page = before
-        page.moveKey(from: from, to: to)
+        page.moveKey(from: from, to: to, slotCount: profile?.displayPositions.count ?? 0)
         guard page != before else { return }
         let destinationWasOccupied = before.keys.contains { $0.position == to }
         configuration.pages[pageIndex] = page
-        isDirty = true
         if selectedPosition == from {
             selectedPosition = to
         } else if selectedPosition == to, destinationWasOccupied {
@@ -205,7 +310,6 @@ final class AppModel: ObservableObject {
               let keyIndex = configuration.pages[pageIndex].keys.firstIndex(where: { $0.position == position })
         else { return }
         configuration.pages[pageIndex].keys.remove(at: keyIndex)
-        isDirty = true
         if selectedPosition == position { selectedPosition = nil }
     }
 
@@ -214,21 +318,45 @@ final class AppModel: ObservableObject {
         deleteKey(at: selectedPosition)
     }
 
-    func updateSelectedPageName(_ name: String) {
-        guard let selectedPageID,
-              let index = configuration.pages.firstIndex(where: { $0.id == selectedPageID }),
-              configuration.pages[index].name != name else { return }
-        configuration.pages[index].name = name
-        isDirty = true
+    func discardChanges() {
+        guard isDirty else { return }
+        configuration = savedConfiguration
+        if selectedPage == nil {
+            selectedPageID = configuration.pages.first?.id
+            selectedPosition = nil
+        } else if selectedKey == nil || profile == nil {
+            selectedPosition = nil
+        }
     }
 
     func save() {
+        guard !isHardwareDiagnostic, !isLive || DeckSession.current().permits(.inspector) else { return }
+        if isLocalTrial {
+            guard trialReady, DeckSession.current(localTrial: true) == .trialConsole,
+                  LocalTrial.accepts(configuration) else { return }
+        }
         do {
-            try store.save(configuration, to: configurationURL)
-            configuration = configuration.upgraded()
-            isDirty = false
+            if isLive || trialReady {
+                configuration = try ShortcutBindings(layout: configurationURL).save(configuration) {
+                    if trialReady {
+                        guard let file = LocalTrial.workspace else { throw CocoaError(.fileWriteInvalidFileName) }
+                        try file.save($0, to: configurationURL)
+                    } else {
+                        try store.save($0, to: configurationURL)
+                    }
+                }
+            } else {
+                try store.save(configuration, to: configurationURL)
+                configuration = configuration.upgraded()
+            }
+            savedConfiguration = configuration
             importedFrom = nil
+            if trialReady {
+                runtime.update(configuration: configuration)
+                return
+            }
             configureEnvironmentFile()
+            guard isLive else { return }
             runtime.update(configuration: configuration)
             configureWebControlServer()
         } catch {
@@ -242,7 +370,8 @@ final class AppModel: ObservableObject {
     }
 
     func runSelectedAction() {
-        guard let key = selectedKey, !runningKeyIDs.contains(key.id) else { return }
+        guard isLive else { return }
+        guard let key = selectedKey, DeckSession.current().permits(.inspector, key: key), !runningKeyIDs.contains(key.id) else { return }
         runningKeyIDs.insert(key.id)
         executionError = nil
         executionResult = nil
@@ -253,7 +382,13 @@ final class AppModel: ObservableObject {
         )
         Task {
             do {
-                executionResult = try await executor.execute(key.trigger, keyID: key.id, context: context)
+                guard DeckSession.current().permits(.inspector, key: key) else {
+                    runningKeyIDs.remove(key.id)
+                    return
+                }
+                executionResult = try await executor.execute(key.trigger, keyID: key.id, context: context) {
+                    DeckSession.current().permits(.inspector, key: key)
+                }
             } catch {
                 report(executionFailure: error)
             }
@@ -267,6 +402,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshExecutionEnvironment() {
+        guard isLive else { return }
         executor.refreshEnvironment()
         configureEnvironmentFile()
     }
@@ -275,7 +411,7 @@ final class AppModel: ObservableObject {
     /// key is still running and the action does not allow concurrent runs —
     /// pressing a busy key is a no-op, not an error worth interrupting for.
     @discardableResult
-    private func runHardwareAction(_ key: KeyConfiguration, pageName: String?, depth: Int) -> Bool {
+    private func runAction(_ key: KeyConfiguration, pageName: String?, origin: PressOrigin, depth: Int) -> Bool {
         let options = key.trigger.executionOptions
         let behavior = options?.behavior ?? .runOnce
         if behavior != .runOnce, activeActions[key.id] != nil {
@@ -304,7 +440,14 @@ final class AppModel: ObservableObject {
         runningKeyIDs.insert(key.id)
         Task {
             do {
-                let result = try await executor.execute(key.trigger, keyID: key.id, context: context)
+                guard DeckSession.current().permits(origin, key: key) else {
+                    runningKeyIDs.remove(key.id)
+                    clearActiveAction(key.id)
+                    return
+                }
+                let result = try await executor.execute(key.trigger, keyID: key.id, context: context) {
+                    DeckSession.current().permits(origin, key: key)
+                }
                 executionResult = result
                 let wasExpectedStop = stoppingManagedActions.remove(key.id) != nil
                 if !result.succeeded, !wasExpectedStop {
@@ -323,6 +466,7 @@ final class AppModel: ObservableObject {
     /// A press that lost the race with an identical one in flight is not a
     /// failure the user needs to dismiss an alert for.
     private func report(executionFailure error: Error) {
+        if error is CancellationError { return }
         if let failure = error as? ActionExecutionError, case .alreadyRunning = failure { return }
         executionError = error.localizedDescription
     }
@@ -379,7 +523,8 @@ final class AppModel: ObservableObject {
         let socketURL = supportURL.appendingPathComponent("control.sock")
         let server = ControlServer { [weak self] request in
             guard let self else { return .failure("StreamDock is shutting down") }
-            return await self.handleControlRequest(request)
+            guard DeckSession.current().permits(.ipc) else { return .failure("Denied") }
+            return await self.handleControlRequest(request, origin: .ipc)
         }
         do {
             try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
@@ -391,7 +536,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func handleControlRequest(_ request: ControlRequest) -> ControlResponse {
+    private func handleControlRequest(_ request: ControlRequest, origin: PressOrigin) -> ControlResponse {
+        guard DeckSession.current().permits(origin) else { return .failure("Denied") }
         switch request.command {
         case ControlCommand.status:
             return ControlResponse(ok: true, detail: deviceStatus)
@@ -408,7 +554,7 @@ final class AppModel: ObservableObject {
             }
             return switchPageViaRuntime(target)
         case ControlCommand.press:
-            return handleControlPress(request)
+            return handleControlPress(request, origin: origin)
         default:
             return .failure("unknown command: \(request.command)")
         }
@@ -437,12 +583,15 @@ final class AppModel: ObservableObject {
         }
         let server = WebControlServer(
             stateProvider: { [weak self] in
-                guard let self else { return WebDeckState(activePage: "", pages: []) }
+                guard let self, DeckSession.current().permits(.web) else {
+                    return WebDeckState(activePage: "", pages: [], profile: nil)
+                }
                 return await self.makeWebDeckState()
             },
             actionHandler: { [weak self] request in
                 guard let self else { return .failure("StreamDock is shutting down") }
-                return await self.handleControlRequest(request)
+                guard DeckSession.current().permits(.web) else { return .failure("Denied") }
+                return await self.handleControlRequest(request, origin: .web)
             }
         )
         do {
@@ -455,13 +604,16 @@ final class AppModel: ObservableObject {
     }
 
     private func makeWebDeckState() -> WebDeckState {
-        let activePage = runtime.activePageName ?? configuration.pages.first?.name ?? ""
+        guard DeckSession.current().permits(.web), let profile = savedConfiguration.settings.profile else {
+            return WebDeckState(activePage: "", pages: [], profile: nil)
+        }
+        let activePage = runtime.activePageName ?? savedConfiguration.pages.first?.name ?? ""
         let activeIDs = Set(activeActions.keys)
-        let pages = configuration.pages.map { page in
+        let pages = savedConfiguration.pages.map { page in
             WebDeckPage(
                 name: page.name,
                 keys: page.keys
-                    .filter { (0..<15).contains($0.position) }
+                    .filter { profile.displayPositions.contains($0.position) }
                     .sorted { $0.position < $1.position }
                     .map { key in
                         WebDeckKey(
@@ -470,15 +622,15 @@ final class AppModel: ObservableObject {
                             icon: key.icon,
                             color: activeIDs.contains(key.id) ? (key.activeColor ?? key.color) : key.color,
                             isActive: activeIDs.contains(key.id),
-                            hasAction: key.trigger != .none
+                            hasAction: key.trigger != .none && key.trigger.kind != .native && key.trigger.kind != .shortcut
                         )
                     }
             )
         }
-        return WebDeckState(activePage: activePage, pages: pages)
+        return WebDeckState(activePage: activePage, pages: pages, profile: profile)
     }
 
-    private func handleControlPress(_ request: ControlRequest) -> ControlResponse {
+    private func handleControlPress(_ request: ControlRequest, origin: PressOrigin) -> ControlResponse {
         guard let reference = request.key, !reference.isEmpty else {
             return .failure("press requires a key position or label")
         }
@@ -486,13 +638,19 @@ final class AppModel: ObservableObject {
             reference: reference,
             page: request.page,
             activePage: runtime.activePageName,
-            in: configuration
+            in: savedConfiguration
         ) else {
             let scope = request.page.map { " on page \"\($0)\"" } ?? ""
             return .failure("no key matching \"\(reference)\"\(scope)")
         }
+        if origin == .web, savedConfiguration.settings.profile?.displayPositions.contains(match.key.position) != true {
+            return .failure("Denied")
+        }
         let name = match.key.label.isEmpty ? "key \(match.key.position)" : match.key.label
+        guard DeckSession.current().permits(origin, key: match.key) else { return .failure("Denied") }
         switch match.key.trigger {
+        case .native, .shortcut:
+            return .failure("Physical only")
         case .none:
             return ControlResponse(ok: true, detail: "\(name) has no action")
         case let .switchPage(target):
@@ -503,7 +661,7 @@ final class AppModel: ObservableObject {
         case .launchApplication, .shellCommand, .inlineScript, .scriptFile, .caffeinate:
             // Same fire-and-forget path as a hardware press, but the chain
             // depth carries over from the requesting action.
-            let pressed = runHardwareAction(match.key, pageName: match.page.name, depth: request.depth ?? 0)
+            let pressed = runAction(match.key, pageName: match.page.name, origin: origin, depth: request.depth ?? 0)
             return ControlResponse(
                 ok: true,
                 detail: pressed ? "pressed \(name) on \(match.page.name)" : "\(name) is still running"
@@ -533,6 +691,7 @@ final class AppModel: ObservableObject {
     }
 
     func disableLegacyAgent() {
+        guard isLive else { return }
         let path = NSString(
             string: "~/Library/LaunchAgents/com.streamdock.run.plist"
         ).expandingTildeInPath
@@ -541,6 +700,7 @@ final class AppModel: ObservableObject {
             return
         }
         let process = Process()
+        process.environment = childEnvironment(ProcessInfo.processInfo.environment)
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = ["unload", "-w", path]
         process.standardOutput = FileHandle.nullDevice
@@ -559,6 +719,7 @@ final class AppModel: ObservableObject {
     // MARK: - Secrets
 
     func loadSecrets() {
+        guard isLive else { return }
         do {
             secrets = try secretsStore.load()
             secretsError = nil
@@ -580,6 +741,7 @@ final class AppModel: ObservableObject {
     /// Encrypts the current secrets to disk and makes them live for the running
     /// deck. Rows with blank names are dropped and duplicates collapse.
     func commitSecrets() {
+        guard isLive else { return }
         do {
             secrets = secretsStore.normalized(secrets)
             try secretsStore.save(secrets)
@@ -591,6 +753,7 @@ final class AppModel: ObservableObject {
     }
 
     func importSecrets(from url: URL) {
+        guard isLive else { return }
         guard let text = try? String(contentsOf: url, encoding: .utf8) else {
             secretsError = "Could not read \(url.lastPathComponent)."
             return
@@ -616,6 +779,7 @@ final class AppModel: ObservableObject {
     }
 
     func exportSecrets(to url: URL) {
+        guard isLive else { return }
         let text = secretsStore.envFileText(for: secrets)
         do {
             try text.write(to: url, atomically: true, encoding: .utf8)

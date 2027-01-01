@@ -8,13 +8,32 @@ struct KeyInspectorView: View {
 
     var body: some View {
         Group {
-            if let binding = model.bindingForSelectedKey() {
+            if model.profile != nil, let binding = model.bindingForSelectedKey() {
                 InspectorForm(key: binding)
+            } else if let position = model.selectedPosition, let button = model.profile?.control(at: position),
+                      model.selectedPage != nil {
+                Form {
+                    Section("\(button.title) · On Press") {
+                        Picker("Action", selection: Binding<KeyTrigger.Kind?>(
+                            get: { nil },
+                            set: { kind in
+                                guard let kind else { return }
+                                model.selectedKey = KeyConfiguration(position: position, trigger: .blank(kind))
+                            }
+                        )) {
+                            Text("Default · \(button.defaultTitle)").tag(KeyTrigger.Kind?.none)
+                            ForEach(KeyTrigger.Kind.allCases.filter { !model.isLocalTrial || $0.supportsLocalTrial }) { kind in
+                                Text(kind.displayName).tag(Optional(kind))
+                            }
+                        }
+                    }
+                }
+                .formStyle(.grouped)
             } else {
                 ContentUnavailableView(
                     "Select a Key",
                     systemImage: "square.grid.3x2",
-                    description: Text("Choose a square on the deck to configure it.")
+                    description: Text("Choose a button on the deck to configure it.")
                 )
             }
         }
@@ -25,55 +44,66 @@ private struct InspectorForm: View {
     @EnvironmentObject private var model: AppModel
     @Binding var key: KeyConfiguration
 
-    private let icons = [
-        "brightness", "bulb", "contrast", "cycle", "dot", "droplet", "gear",
-        "lock", "meter", "minus", "monitor", "moon", "play", "plus", "power",
-        "refresh", "sun",
-    ]
-
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                Section("Appearance") {
-                    TextField("Label", text: $key.label)
-                    Picker("Icon", selection: $key.icon) {
-                        Text("None").tag(String?.none)
-                        ForEach(icons, id: \.self) { Text($0.capitalized).tag(Optional($0)) }
+                if let button = model.profile?.control(at: key.position) {
+                    Section(button.title) {
+                        Button("Restore Default · \(button.defaultTitle)") { model.selectedKey = nil }
                     }
-                    ColorRow(colorHex: $key.color)
-                    if key.trigger.executionOptions?.behavior != .runOnce {
-                        ColorRow(label: "Active Color", colorHex: activeColor)
+                } else {
+                    Section("Appearance") {
+                        TextField("Label", text: $key.label)
+                        if key.trigger == .native(.mute) {
+                            LabeledContent("Icon", value: "Follows mute state")
+                        } else {
+                            Picker("Icon", selection: $key.icon) {
+                                Text(key.trigger.kind == .shortcut ? "Automatic" : "None").tag(String?.none)
+                                ForEach(KeyIcon.symbols.sorted(by: { $0.key < $1.key }), id: \.key) { entry in
+                                    Label(entry.key.capitalized, systemImage: entry.value)
+                                        .tag(Optional(entry.key))
+                                }
+                            }
+                        }
+                        ColorRow(colorHex: $key.color)
+                        if key.trigger.executionOptions?.behavior != .runOnce {
+                            ColorRow(label: "Active Color", colorHex: activeColor)
+                        }
                     }
                 }
 
                 Section("On Press") {
                     Picker("Action", selection: triggerKind) {
-                        ForEach(KeyTrigger.Kind.allCases) { kind in
+                        ForEach(KeyTrigger.Kind.allCases.filter { !model.isLocalTrial || $0.supportsLocalTrial }) { kind in
                             Text(kind.displayName).tag(kind)
                         }
                     }
                     ActionEditor(key: $key)
                 }
 
-                Section {
-                    Button("Delete Key", systemImage: "trash", role: .destructive) {
-                        model.deleteSelectedKey()
+                if model.profile?.control(at: key.position) == nil {
+                    Section {
+                        Button("Delete Key", systemImage: "trash", role: .destructive) {
+                            model.deleteSelectedKey()
+                        }
+                        .help("Remove this key from the deck")
+                        .accessibilityIdentifier("inspector-delete-key")
                     }
-                    .help("Remove this key from the deck")
-                    .accessibilityIdentifier("inspector-delete-key")
                 }
             }
             .formStyle(.grouped)
 
-            Divider()
-            executionPanel
+            if !model.isLocalTrial {
+                Divider()
+                executionPanel
+            }
         }
     }
 
     private var triggerKind: Binding<KeyTrigger.Kind> {
         Binding(
             get: { key.trigger.kind },
-            set: { key.trigger = .blank($0) }
+            set: { key.allowWhenLocked = false; key.trigger = .blank($0) }
         )
     }
 
@@ -204,12 +234,24 @@ private struct ColorRow: View {
 }
 
 private struct ActionEditor: View {
+    @EnvironmentObject private var model: AppModel
     @Binding var key: KeyConfiguration
 
     var body: some View {
         switch key.trigger {
+        case let .shortcut(id):
+            ShortcutPicker(key: $key, selection: id, library: model.trialReady ? .localTrial : .shared,
+                           canRefresh: model.isLive || model.trialReady, isTrial: model.trialReady)
+        case let .native(action):
+            Picker("Deck action", selection: Binding(
+                get: { action },
+                set: { key.allowWhenLocked = false; key.trigger = .native($0) }
+            )) {
+                ForEach(NativeAction.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            if !model.isLocalTrial { Toggle("Allow when locked", isOn: $key.allowWhenLocked) }
         case .none:
-            Text("This key only displays its face.")
+            Text(model.profile?.control(at: key.position) == nil ? "This key only displays its face." : "Default paging is disabled.")
                 .foregroundStyle(.secondary)
         case .sleepDeck:
             Text("Turns off the deck displays until the next key press.")
@@ -513,5 +555,92 @@ private struct ExecutionOptionsEditor: View {
         if value >= 3600 { return "\(value / 3600)h \((value % 3600) / 60)m" }
         if value >= 60 { return "\(value / 60)m" }
         return "\(value)s"
+    }
+}
+
+private struct ShortcutPicker: View {
+    @Binding var key: KeyConfiguration
+    let selection: UUID?
+    @ObservedObject var library: ShortcutLibrary
+    let canRefresh: Bool
+    var isTrial = false
+    var isPreview = false
+
+    var body: some View {
+        Button(isPreview ? "Load Sample Shortcuts" : "Refresh Shortcuts") {
+            guard canRefresh else { return }
+            library.refresh()
+        }
+        .disabled(!canRefresh || library.busy)
+        .onAppear {
+            if canRefresh && isTrial && !isPreview { library.loadIfNeeded() }
+        }
+        if library.failed {
+            Text(isTrial ? "Couldn’t load Shortcuts. Check console login." : "Couldn’t load Shortcuts. Check that the session is unlocked.")
+        } else if let entries = library.entries {
+            if entries.isEmpty { Text("No shortcuts found.") }
+            if entries.contains(where: \.ambiguous) {
+                Text("Duplicate names are unavailable. Rename in Shortcuts and refresh.")
+            }
+            Picker("Shortcut", selection: Binding<UUID?>(
+                get: { library.available(selection)?.id },
+                set: { key.trigger = .shortcut($0) }
+            )) {
+                Text("Choose a shortcut").tag(UUID?.none)
+                ForEach(entries.filter { !$0.ambiguous }) { entry in
+                    Text(verbatim: entry.name).tag(Optional(entry.id))
+                }
+            }
+            if selection != nil && library.available(selection) == nil {
+                Text("Selection missing or ambiguous.")
+            }
+        } else if library.isLoading {
+            ProgressView("Loading Shortcuts…")
+        }
+        if selection != nil {
+            Button("Clear Selection") { key.trigger = .shortcut(nil) }
+        }
+        Text(pickerHelp).font(.caption)
+    }
+
+    private var pickerHelp: String {
+        if isPreview { return "Sample choices are temporary and are never run." }
+        let policy = isTrial ? "Physical presses can run Shortcuts while locked." : "Physical presses only while unlocked."
+        return policy + " Selection changes won’t apply on this Mac until you save. Refresh after reopening to enable shortcuts. Shortcuts can run scripts and change after selection."
+    }
+}
+
+struct ShortcutPreviewView: View {
+    @StateObject private var library = ShortcutLibrary.samplePreview()
+    @State private var key = KeyConfiguration(position: 0, trigger: .shortcut(nil))
+    @State private var simulatedName: String?
+
+    private var selection: UUID? {
+        if case let .shortcut(id) = key.trigger { return id }
+        return nil
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Text("Shortcut Picker Preview").font(.title2.bold())
+                Text("Try assigning a sample Shortcut. This preview does not read your Shortcuts, use the dock, or save changes.")
+                    .foregroundStyle(.secondary)
+            }
+            Section("Run Shortcut") {
+                ShortcutPicker(key: $key, selection: selection, library: library,
+                               canRefresh: true, isPreview: true)
+                Button("Simulate Press", systemImage: "play.circle") {
+                    simulatedName = library.available(selection)?.name
+                }
+                .disabled(library.available(selection) == nil)
+                if let simulatedName {
+                    Text("Would run: \(simulatedName). Nothing was executed.")
+                        .accessibilityIdentifier("shortcut-preview-result")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onChange(of: selection) { _, _ in simulatedName = nil }
     }
 }

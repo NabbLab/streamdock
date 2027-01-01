@@ -135,6 +135,7 @@ private enum LegacyTOMLDecoder {
             let value = parseScalar(split.value)
             if section == .settings {
                 switch split.key {
+                case "device_model": settings.deviceModel = value as? String ?? ""
                 case "brightness": settings.brightness = value as? Int ?? settings.brightness
                 case "keepalive_seconds": settings.keepaliveSeconds = numeric(value) ?? settings.keepaliveSeconds
                 case "clear_on_exit": settings.clearOnExit = value as? Bool ?? settings.clearOnExit

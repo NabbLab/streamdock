@@ -70,7 +70,7 @@ class StreamDockUITestCase: XCTestCase {
     }
 
     var saveButton: XCUIElement {
-        app.windows.firstMatch.toolbars.buttons["Save"]
+        app.windows.firstMatch.buttons["Save"]
     }
 
     func expectLabel(

@@ -27,9 +27,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/stevemurr/streamdock"
-Repository = "https://github.com/stevemurr/streamdock"
-Issues = "https://github.com/stevemurr/streamdock/issues"
+Upstream = "https://github.com/stevemurr/streamdock"
 
 [project.scripts]
 streamdock = "streamdock.cli:app"

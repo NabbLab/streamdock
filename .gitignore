@@ -27,3 +27,9 @@ test-results/
 # secrets (never commit)
 secrets.env
 *.secret
+.env
+.env.*
+!.env.example
+*.p12
+*.mobileprovision
+*.provisionprofile
