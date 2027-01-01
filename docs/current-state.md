@@ -12,6 +12,6 @@ Start with [README](../README.md) and the [native architecture and build guide](
 
 - Extend verification on the M18 before broadening compatibility claims. New profiles require documented wire behavior, automated coverage and physical validation.
 - Explore [read-only model suggestions](m18-phase-2.md#read-only-discovery-plan). Keep manual selection and require confirmation for ambiguous matches. Automatic model detection is not implemented.
-- Validate the new offline editor and explicit connection on a clean Mac and an M18. Verify manual Shortcut refresh and separate per-connection consent for physical execution while locked. Ordinary mode excludes legacy imports and direct commands. Trial modes remain unsupported for installation. See the [release process](releases.md) for verification and distribution requirements.
+- On one M18, built-in page navigation and a locally assigned notification-only Shortcut worked both unlocked and with the Mac awake at the lock screen. The Shortcut used manual catalog refresh and the separate per-connection opt-in. Display-off, system sleep, and a clean-account install are not covered by that check. Ordinary mode excludes legacy imports and direct commands. See the [release process](releases.md) for the remaining gates.
 
 Keep this note about contributor-relevant behavior, verification and roadmap. Do not include live trial paths or recovery state, private coordination, personal layouts, credentials, or raw operational evidence.

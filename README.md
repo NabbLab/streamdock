@@ -19,7 +19,7 @@ compatibility. A SwiftUI app is the primary editor and runtime; a userspace
 Development validation is on macOS (Apple Silicon). There is no supported
 install or distribution release yet.
 
-The [workspace-local trial](docs/m18-phase-2.md#launch-at-login-and-rollback) offers **Launch at Login** in the menu bar, off by default. Closing the editor keeps physical keys active even while locked. Use **Open Editor** to return or **Quit** to stop. When enabled on macOS 15+, Finder may also launch in the background. Turn login off before removing the trial.
+The ordinary editor starts offline and does not register at login. The separate [Debug hardware trial](docs/m18-phase-2.md#launch-at-login-and-rollback) has an opt-in **Launch at Login** setting; it is not a distribution feature.
 
 ## Highlights
 
@@ -29,10 +29,7 @@ The [workspace-local trial](docs/m18-phase-2.md#launch-at-login-and-rollback) of
   implemented. See [manual device profiles](docs/m18-phase-2.md#manual-device-profiles-in-swift).
 - **Native editor** — 3×5 deck grid with drag-and-drop, named pages, and a
   key inspector: icons, colors, images, meter levels, live device preview.
-- **Typed actions** — open apps, run shell commands, inline
-  Python/Bash/Zsh/AppleScript with syntax highlighting and language
-  detection, script files, page switches, deck sleep. Test-run any action
-  and capture its output without touching the device.
+- **Deck actions** — change pages, sleep or wake the deck, and control supported system audio. Apple Shortcuts require an explicit local assignment and a separate opt-in for each connection. The ordinary editor does not run arbitrary commands or provide an action test runner.
 - **Hardware paging** — the three buttons under the screen page
   previous / first / next out of the box. Select **Left**, **Center** or **Right**
   below the native grid to override a button per page. **No Action** disables
@@ -43,15 +40,8 @@ The [workspace-local trial](docs/m18-phase-2.md#launch-at-login-and-rollback) of
   For Solid or Device Default, **LED brightness** sets 0–100% separately from
   the LCD. It starts at the saved value or 100% if no value is saved.
   An unconfigured layout leaves the LEDs alone until a mode is saved.
-- **Macros (key references)** — any key's script can press other keys and
-  switch pages through a local control socket, `streamdock` helper CLI, and
-  Python bridge, with loop protection.
-- **Secrets** — AES-GCM-encrypted environment store backed by the login
-  Keychain; commands reference `$TOKEN`, configs stay clean.
-- **Runtime** — menu-bar app, launch-at-login, keep-alive, auto reconnect,
-  idle screen-off, config hot-reload.
-- **Phone controls** — optional local-network web server with a responsive button
-  grid and page switching; no editor, configuration, or secrets are exposed.
+
+Legacy Debug mode retains the scripting, Keychain-backed variables, local control socket, and optional LAN interface inherited from upstream. These are not available in an ordinary launch.
 
 ## Developer build
 
