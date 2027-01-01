@@ -3,7 +3,7 @@ name = "streamdock"
 version = "0.1.0"
 description = "Userspace driver + CLI for HOTSPOTEK / MiraBox-Ajazz 'Stream Dock' macropads (off-brand Elgato Stream Deck clones)."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Steve Murr" }]
 keywords = ["streamdeck", "stream-dock", "mirabox", "ajazz", "macropad", "hid", "hidapi"]
@@ -19,9 +19,8 @@ classifiers = [
 ]
 dependencies = [
     "hidapi>=0.14",
-    "pillow>=10.0",
+    "pillow>=13.0.0",
     "typer>=0.12",
-    "tomli>=2.0; python_version < '3.11'",
     "rumps>=0.4.0; sys_platform == 'darwin'",   # menu bar status icon (macOS only)
     "pyyaml>=6.0.3",
 ]
@@ -34,7 +33,7 @@ streamdock = "streamdock.cli:app"
 
 [dependency-groups]
 dev = [
-    "pytest>=8.0",
+    "pytest>=9.2.0",
     "ruff>=0.6",
 ]
 

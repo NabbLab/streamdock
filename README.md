@@ -6,7 +6,7 @@
 
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black?logo=apple)
 ![SwiftUI](https://img.shields.io/badge/SwiftUI-native-orange?logo=swift)
-![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776ab?logo=python&logoColor=white)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?logo=python&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green)
 
 </div>
