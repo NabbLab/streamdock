@@ -1,6 +1,7 @@
 import Combine
 import Darwin
 import Foundation
+import os
 
 public struct ShortcutEntry: Identifiable, Equatable, Sendable {
     public let id: UUID
@@ -50,13 +51,22 @@ enum ShortcutCommand: Equatable {
     func launch(localTrial: Bool = false, session: (() -> DeckSession)? = nil,
                 spawn: (Process) throws -> Void = { try $0.run() },
                 completion: @escaping ShortcutLibrary.Completion) {
+        launchIfAllowed({
+            let state = session?() ?? DeckSession.current(localTrial: localTrial)
+            return state == (localTrial ? .trialConsole : .unlocked)
+        }, spawn: spawn, completion: completion)
+    }
+
+    @MainActor
+    func launchIfAllowed(_ allowed: () -> Bool,
+                         spawn: (Process) throws -> Void = { try $0.run() },
+                         completion: @escaping ShortcutLibrary.Completion) {
         let child = process()
         let reader = (child.standardOutput as? Pipe)?.fileHandleForReading
         if let reader, fcntl(reader.fileDescriptor, F_SETFL, O_NONBLOCK) == -1 {
             return completion(nil)
         }
-        let state = session?() ?? DeckSession.current(localTrial: localTrial)
-        guard state == (localTrial ? .trialConsole : .unlocked) else { return completion(nil) }
+        guard allowed() else { return completion(nil) }
         do { try spawn(child) } catch { return completion(nil) }
         Task.detached {
             let result = Self.collect(child, reader)
@@ -95,6 +105,16 @@ enum ShortcutCommand: Equatable {
 
 @MainActor
 public final class ShortcutLibrary: ObservableObject {
+    typealias EditorLaunch = @MainActor (ShortcutCommand, () -> Bool, @escaping Completion) -> Void
+
+    // A refresh has no run capability, even if press() is called by mistake.
+    static func editorCatalog(console: @escaping () -> Bool, launch: @escaping EditorLaunch) -> ShortcutLibrary {
+        ShortcutLibrary { command, finish in
+            guard command == .list, console() else { return finish(nil) }
+            launch(.list, console, finish)
+        }
+    }
+
     public static let shared = ShortcutLibrary()
     public static let localTrial = ShortcutLibrary { command, finish in
         command.launch(localTrial: true, completion: finish)
@@ -115,7 +135,11 @@ public final class ShortcutLibrary: ObservableObject {
     typealias Launch = @MainActor (ShortcutCommand, @escaping Completion) -> Void
     private let launch: Launch
     @Published public private(set) var entries: [ShortcutEntry]?
-    @Published public private(set) var busy = false
+    // Invalidate pending physical presses across busy transitions and applied layout changes.
+    let revision = OSAllocatedUnfairLock(initialState: 0)
+    @Published public private(set) var busy = false {
+        didSet { revision.withLock { $0 &+= 1 } }
+    }
     @Published public private(set) var isLoading = false
     @Published public private(set) var failed = false
 
@@ -126,6 +150,14 @@ public final class ShortcutLibrary: ObservableObject {
     public func available(_ id: UUID?) -> ShortcutEntry? {
         entries?.first { $0.id == id && !$0.ambiguous }
     }
+
+    func reserveSelection(_ id: UUID?) -> UUID? {
+        guard !busy, let entry = available(id) else { return nil }
+        busy = true
+        return entry.id
+    }
+
+    func releaseSelection() { busy = false }
 
     public func loadIfNeeded() {
         guard entries == nil else { return }
@@ -155,16 +187,15 @@ public final class ShortcutLibrary: ObservableObject {
     }
 
     func press(_ id: UUID?, completion: @escaping @MainActor @Sendable (Bool) -> Void) {
-        guard !busy, let entry = available(id) else { return completion(false) }
-        busy = true
-        launch(.run(entry.id)) { [self] data in
+        guard let selected = reserveSelection(id) else { return completion(false) }
+        launch(.run(selected)) { [self] data in
             busy = false
             completion(data != nil)
         }
     }
 }
 
-// Only live startup and Save use this store. Decoding alone never grants a binding.
+// Local startup and Save use this store. Decoding alone never grants a binding.
 public struct ShortcutBindings {
     public typealias Records = [String: String]
     private let readRecords: () -> Records

@@ -78,8 +78,11 @@ opens an offline editor. To use the selected deck, save the layout and choose
 that default. **Connect with locked controls…** separately allows anyone at the
 deck to navigate, sleep or wake the deck and adjust volume or mute even while
 locked. It requires a confirmed local console login and expires on disconnect.
-Ordinary mode does not import
-legacy configurations or run commands or Shortcuts; see the [native guide](macos/README.md).
+**Connect with locked controls and Shortcuts…** additionally lets anyone at
+the dock run locally assigned Apple Shortcuts while locked. Shortcuts can
+run scripts, launch apps, access the network and change after selection.
+See the [native guide](macos/README.md) for manual refresh and consent.
+Ordinary mode has no legacy import or direct command execution.
 The [M18 trial](docs/m18-phase-2.md) is a separate, workspace-only workflow.
 Do not install an ad-hoc candidate over a working copy.
 

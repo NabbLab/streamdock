@@ -79,7 +79,7 @@ private struct InspectorForm: View {
                         }
                     }
                     if model.isEditor && !key.trigger.kind.availableInEditor {
-                        Text("This action is unavailable. Choose a built-in action.")
+                        Text("This action is unavailable. Choose a built-in action or Run Shortcut.")
                     } else {
                         ActionEditor(key: $key)
                     }
@@ -244,8 +244,9 @@ private struct ActionEditor: View {
     var body: some View {
         switch key.trigger {
         case let .shortcut(id):
-            ShortcutPicker(key: $key, selection: id, library: model.trialReady ? .localTrial : .shared,
-                           canRefresh: model.isLive || model.trialReady, isTrial: model.trialReady)
+            ShortcutPicker(key: $key, selection: id, library: model.isEditor ? model.editorCatalog : (model.trialReady ? .localTrial : .shared),
+                           canRefresh: model.isEditor || model.isLive || model.trialReady, isTrial: model.trialReady,
+                           isEditor: model.isEditor, shortcutsEnabled: model.connectionPolicy == .localShortcuts)
         case let .native(action):
             Picker("Deck action", selection: Binding(
                 get: { action },
@@ -568,6 +569,8 @@ private struct ShortcutPicker: View {
     @ObservedObject var library: ShortcutLibrary
     let canRefresh: Bool
     var isTrial = false
+    var isEditor = false
+    var shortcutsEnabled = false
     var isPreview = false
 
     var body: some View {
@@ -580,7 +583,7 @@ private struct ShortcutPicker: View {
             if canRefresh && isTrial && !isPreview { library.loadIfNeeded() }
         }
         if library.failed {
-            Text(isTrial ? "Couldn’t load Shortcuts. Check console login." : "Couldn’t load Shortcuts. Check that the session is unlocked.")
+            Text(isTrial || isEditor ? "Couldn’t load Shortcuts. Check console login." : "Couldn’t load Shortcuts. Check that the session is unlocked.")
         } else if let entries = library.entries {
             if entries.isEmpty { Text("No shortcuts found.") }
             if entries.contains(where: \.ambiguous) {
@@ -600,6 +603,11 @@ private struct ShortcutPicker: View {
             }
         } else if library.isLoading {
             ProgressView("Loading Shortcuts…")
+        } else if isEditor {
+            Text("Unavailable until you refresh Shortcuts.")
+        }
+        if isEditor && selection == nil {
+            Text("No local assignment. Select a Shortcut and save.")
         }
         if selection != nil {
             Button("Clear Selection") { key.trigger = .shortcut(nil) }
@@ -609,6 +617,10 @@ private struct ShortcutPicker: View {
 
     private var pickerHelp: String {
         if isPreview { return "Sample choices are temporary and are never run." }
+        if isEditor {
+            let state = shortcutsEnabled ? "Physical Shortcuts enabled, including while locked." : "Requires Connect with locked controls and Shortcuts…"
+            return state + " Refresh Shortcuts after opening the editor. Only locally selected, saved assignments can run."
+        }
         let policy = isTrial ? "Physical presses can run Shortcuts while locked." : "Physical presses only while unlocked."
         return policy + " Selection changes won’t apply on this Mac until you save. Refresh after reopening to enable shortcuts. Shortcuts can run scripts and change after selection."
     }

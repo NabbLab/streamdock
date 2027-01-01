@@ -229,24 +229,40 @@ public final class DeckRuntimeController {
     private var hardwareDiagnostic = false
     private let logger = Logger(subsystem: "com.stevemurr.StreamDock", category: "Runtime")
 
+    // Sampled on the HID callback thread. Nil until a complete editor display is ready.
+    private let displayGeneration = OSAllocatedUnfairLock<UUID?>(initialState: nil)
     private var session: UUID?
     private var profile: DeviceProfile { device.profile }
 
     public convenience init() {
-        self.init(driver: StreamDockHIDDevice()) { id in
+        self.init(driver: StreamDockHIDDevice(), makeDriver: { id in
             DeviceProfile.supported.first { $0.id == id }.map { StreamDockHIDDevice(profile: $0) }
-        }
+        }, launch: Self.launchEditorCommand)
     }
 
     public convenience init(device: StreamDockHIDDevice) {
-        self.init(driver: device)
+        self.init(driver: device, launch: Self.launchEditorCommand)
     }
 
+    public private(set) lazy var editorCatalog = ShortcutLibrary.editorCatalog(console: { [weak self] in
+        guard let self else { return false }
+        guard self.editorSession(.localShortcuts) else {
+            if self.editor { self.endEditorConnection(status: "Offline · local login not confirmed") }
+            return false
+        }
+        return true
+    }, launch: launch)
+    private static let launchEditorCommand: ShortcutLibrary.EditorLaunch = { command, allowed, finish in
+        command.launchIfAllowed(allowed, completion: finish)
+    }
+    private let launch: ShortcutLibrary.EditorLaunch
     private let editorSession: @Sendable (EditorPolicy) -> Bool
 
     init(driver device: any DeckDriver,
          makeDriver: ((String) -> (any DeckDriver)?)? = nil,
+         launch: @escaping ShortcutLibrary.EditorLaunch = { _, _, finish in finish(nil) },
          editorSession: @escaping @Sendable (EditorPolicy) -> Bool = { $0.currentAccess() }) {
+        self.launch = launch
         self.editorSession = editorSession
         self.device = device
         self.makeDriver = makeDriver
@@ -317,7 +333,10 @@ public final class DeckRuntimeController {
         }
         // Invalidate queued presses immediately, even before MainActor processes removal.
         let revoked = OSAllocatedUnfairLock(initialState: false)
-        device.setButtonHandler { [weak self, editorSession] position, isDown in
+        let revision = editorCatalog.revision
+        device.setButtonHandler { [weak self, editorSession, displayGeneration] position, isDown in
+            let display = displayGeneration.withLock { $0 }
+            let receipt = revision.withLock { $0 }
             if hardwareDiagnostic, position == 0 {
                 Self.diagnosticEvent(isDown ? "hid_down" : "hid_up")
             }
@@ -336,7 +355,15 @@ public final class DeckRuntimeController {
                     guard self.checkAccess() else { return }
                     guard self.device.isConnected else { self.deviceWasRemoved(); return }
                 }
-                self.handle(position: position, isDown: isDown, received: received)
+                // Track releases and held buttons even when the display changed.
+                guard self.pressFilter.accepts(position: position, isDown: isDown) else { return }
+                if editor {
+                    guard let display, displayGeneration.withLock({ $0 == display }) else { return }
+                }
+                self.handle(position: position, isDown: isDown, received: received) { id in
+                    guard editorPolicy == .localShortcuts, let display else { return }
+                    self.runEditorShortcut(id, token: token, receipt: receipt, display: display, revoked: revoked)
+                }
             }
         }
         device.setRemovalHandler { [weak self] in
@@ -367,6 +394,7 @@ public final class DeckRuntimeController {
     }
 
     private func endSession() {
+        displayGeneration.withLock { $0 = nil }
         editorPolicy = nil
         guard session != nil else { return }
         session = nil
@@ -396,6 +424,7 @@ public final class DeckRuntimeController {
         }
         if changedModel { endSession() }
         let previousPage = activePage
+        if editor, !asleep { displayGeneration.withLock { $0 = nil } }
         self.configuration = configuration
         heartbeat?.updateInterval(configuration.settings.keepaliveSeconds)
         lastActivity = Date()
@@ -441,6 +470,7 @@ public final class DeckRuntimeController {
     }
 
     public func renderActivePage() throws {
+        if editor { displayGeneration.withLock { $0 = nil } }
         guard session != nil, let page = activePage else { return }
         let needsMute = !hardwareDiagnostic && page.keys.contains {
             profile.displayPositions.contains($0.position) && $0.trigger == .native(.mute)
@@ -450,6 +480,7 @@ public final class DeckRuntimeController {
         for key in page.keys.sorted(by: { $0.position < $1.position }) {
             try renderKey(key)
         }
+        if editor { displayGeneration.withLock { $0 = UUID() } }
         onStatusChange?("Connected")
     }
 
@@ -506,9 +537,12 @@ public final class DeckRuntimeController {
     public func sleepDeck() {
         guard session != nil, device.isConnected, !asleep else { return }
         do {
+            if editor { displayGeneration.withLock { $0 = nil } }
             try device.sleepDisplay()
             flashes.cancelAll()
             asleep = true
+            // A sleeping deck accepts wake-only presses, including after an asleep save.
+            if editor { displayGeneration.withLock { $0 = UUID() } }
             applyLighting(.sleep)
             onStatusChange?("Deck asleep · press any key to wake")
         } catch { handleOperationalError(error) }
@@ -569,10 +603,31 @@ public final class DeckRuntimeController {
         }
     }
 
-    private func handle(position: Int, isDown: Bool, received: DeckSession) {
+    private func runEditorShortcut(_ selection: UUID?, token: UUID, receipt: Int, display: UUID,
+                                   revoked: OSAllocatedUnfairLock<Bool>) {
+        let revision = editorCatalog.revision
+        guard revision.withLock({ $0 == receipt }),
+              let id = editorCatalog.reserveSelection(selection) else {
+            onStatusChange?("Shortcut unavailable or busy · check selection and refresh")
+            return
+        }
+        let reserved = revision.withLock { $0 }
+        launch(.run(id), {
+            self.session == token && self.editorPolicy == .localShortcuts &&
+                self.device.isConnected && self.checkAccess() &&
+                self.session == token && self.editorPolicy == .localShortcuts &&
+                self.displayGeneration.withLock { $0 == display } &&
+                revision.withLock { $0 == reserved } && !revoked.withLock { $0 }
+        }) { [weak self, editorCatalog] result in
+            editorCatalog.releaseSelection()
+            guard self?.session == token else { return }
+            self?.onStatusChange?(result == nil ? "Shortcut denied or failed" : "Connected")
+        }
+    }
+
+    private func handle(position: Int, isDown: Bool, received: DeckSession, editorRun: (UUID?) -> Void) {
         lastActivity = Date()
         guard profile.displayPositions.contains(position) || profile.control(at: position) != nil else { return }
-        guard pressFilter.accepts(position: position, isDown: isDown) else { return }
         let binding = activePage?.keys.first { $0.position == position }
         if let editorPolicy {
             guard isDown, editorPolicy.permitsPhysicalKey(asleep ? nil : binding) else { return }
@@ -584,6 +639,7 @@ public final class DeckRuntimeController {
         if asleep {
             if hardwareDiagnostic, position == 0 { Self.diagnosticEvent("wake_only") }
             do {
+                if editor { displayGeneration.withLock { $0 = nil } }
                 try device.wake()
                 try device.setBrightness(configuration.settings.brightness)
                 asleep = false
@@ -609,6 +665,10 @@ public final class DeckRuntimeController {
         case .none:
             break
         case let .shortcut(id):
+            if editor {
+                editorRun(key.shortcutToken == nil ? nil : id)
+                break
+            }
             let library = localTrial ? ShortcutLibrary.localTrial : ShortcutLibrary.shared
             if library.isLoading {
                 onStatusChange?("Shortcuts are loading. Press again in a moment.")
@@ -667,17 +727,20 @@ public final class DeckRuntimeController {
     public func switchPage(_ target: String) -> Bool {
         let count = configuration.pages.count
         guard count > 0 else { return false }
+        let destination: Int
         switch DeckConfiguration.Navigation(rawValue: target) {
-        case .next: activePageIndex = (activePageIndex + 1) % count
-        case .prev: activePageIndex = (activePageIndex - 1 + count) % count
-        case .first: activePageIndex = 0
+        case .next: destination = (activePageIndex + 1) % count
+        case .prev: destination = (activePageIndex - 1 + count) % count
+        case .first: destination = 0
         case nil:
             guard let index = configuration.namedPageIndex(target) else {
                 onStatusChange?("Unknown page: \(target)")
                 return false
             }
-            activePageIndex = index
+            destination = index
         }
+        if editor, !asleep { displayGeneration.withLock { $0 = nil } }
+        activePageIndex = destination
         flashes.cancelAll()
         if device.isConnected, !asleep {
             do { try renderActivePage() } catch { handleOperationalError(error) }
@@ -741,6 +804,16 @@ public final class DeckRuntimeController {
     private func installPowerObservers(token: UUID) {
         guard powerObservers.isEmpty else { return }
         let center = NSWorkspace.shared.notificationCenter
+        if editor {
+            powerObservers.append(center.addObserver(
+                forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard self?.session == token else { return }
+                    self?.endEditorConnection(status: "Offline · console session changed")
+                }
+            })
+        }
         powerObservers.append(center.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,

@@ -356,6 +356,15 @@ final class NativeActionTests: XCTestCase {
     }
 
     @MainActor
+    func testEditorDenialAtProcessBoundary() {
+        for command in [ShortcutCommand.list, .run(UUID())] {
+            command.launchIfAllowed({ false }, spawn: { _ in XCTFail("Unauthorized process") }) {
+                XCTAssertNil($0)
+            }
+        }
+    }
+
+    @MainActor
     func testShortcutCommands() {
         let id = UUID()
         let list = ShortcutCommand.list.process()

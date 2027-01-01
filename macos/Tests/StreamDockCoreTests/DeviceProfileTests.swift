@@ -8,7 +8,13 @@ import Yams
 // Only keepAlive runs off the main actor and it touches no mutable state.
 private final class RecordingDriver: DeckDriver, @unchecked Sendable {
     let profile: DeviceProfile
-    var isConnected = false
+    var onConnectionRead: (() -> Void)?
+    var onImage: (() throws -> Void)?
+    private var connected = false
+    var isConnected: Bool {
+        get { onConnectionRead?(); return connected }
+        set { connected = newValue }
+    }
     var connections = 0
     var output = [String]()
     var images = [Int: Data]()
@@ -26,13 +32,180 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
     func sleepDisplay() { output.append("sleep") }
     func setBrightness(_ value: Int) { output.append("display") }
     func clearAll() { output.append("clear") }
-    func setImage(position: Int, jpeg: Data) { images[position] = jpeg }
+    func setImage(position: Int, jpeg: Data) throws {
+        try onImage?()
+        images[position] = jpeg
+    }
     func setLighting(_ color: DeckRGB) { output.append("color") }
     func setLEDBrightness(_ percent: UInt8) { output.append("brightness") }
     func resetLighting() { output.append("reset") }
 }
 
 final class DeviceProfileTests: XCTestCase {
+    @MainActor
+    func testEditorRejectsPressDuringPageRender() async throws {
+        try await verifyShortcutBoundary(duringRender: true)
+    }
+
+    @MainActor
+    func testEditorRechecksConsoleAfterFinalConnectionRead() async throws {
+        try await verifyShortcutBoundary(duringRender: false)
+    }
+
+    @MainActor
+    private func verifyShortcutBoundary(duringRender: Bool) async throws {
+        let driver = RecordingDriver(.m18)
+        let console = OSAllocatedUnfairLock(initialState: true)
+        let id = UUID()
+        var runs = 0
+        var checked = false
+        let runtime = DeckRuntimeController(driver: driver, launch: { command, allowed, done in
+            if command == .list {
+                return done(allowed() ? Data("Local (\(id))".utf8) : nil)
+            }
+            if !duringRender {
+                driver.onConnectionRead = {
+                    checked = true
+                    console.withLock { $0 = false }
+                }
+            }
+            if allowed() { runs += 1 }
+            driver.onConnectionRead = nil
+            done(nil)
+        }, editorSession: { _ in console.withLock { $0 } })
+        defer { runtime.stop() }
+        var records = ShortcutBindings.Records()
+        let bindings = ShortcutBindings(read: { records }, write: { records = $0 })
+        let draft = DeckConfiguration(pages: [.init(name: "Before"), .init(name: "After", keys: [
+            .init(position: 0, trigger: .shortcut(id))
+        ])])
+        let saved = bindings.save(draft) { _ in }
+        runtime.startEditor(configuration: bindings.restore(saved), policy: .localShortcuts)
+        runtime.editorCatalog.refresh()
+        let button = try XCTUnwrap(driver.button)
+        let tap = { button(0, true); button(0, false) }
+        if duringRender {
+            driver.onImage = {
+                checked = true
+                tap()
+            }
+        }
+        XCTAssertTrue(runtime.switchPage("After"))
+        driver.onImage = nil
+        if !duringRender { tap() }
+        await Task.yield()
+        XCTAssertTrue(checked)
+        XCTAssertEqual(runs, 0)
+        if duringRender {
+            tap()
+            await Task.yield()
+            XCTAssertEqual(runs, 1)
+
+            driver.onImage = { throw CocoaError(.fileWriteUnknown) }
+            XCTAssertThrowsError(try runtime.renderActivePage())
+            driver.onImage = nil
+            tap()
+            await Task.yield()
+            XCTAssertEqual(runs, 1)
+            try runtime.renderActivePage()
+            tap()
+            await Task.yield()
+            XCTAssertEqual(runs, 2)
+        } else {
+            XCTAssertFalse(driver.isConnected)
+        }
+    }
+
+    @MainActor
+    func testEditorShortcutRequiresFreshPhysicalConsentAndCatalog() async throws {
+        let driver = RecordingDriver(.m18)
+        let console = OSAllocatedUnfairLock(initialState: true)
+        let id = UUID()
+        var calls = [ShortcutCommand]()
+        var finish: ShortcutLibrary.Completion?
+        let denyAtSpawn = OSAllocatedUnfairLock(initialState: false)
+        let runtime = DeckRuntimeController(driver: driver, launch: { command, allowed, done in
+            if denyAtSpawn.withLock({ $0 }) { console.withLock { $0 = false } }
+            guard allowed() else { return done(nil) }
+            calls.append(command)
+            finish = done
+        }, editorSession: { _ in console.withLock { $0 } })
+        defer { runtime.stop() }
+        runtime.onExecutableAction = { _ in XCTFail("Unexpected executable action") }
+        let draft = DeckConfiguration(pages: [.init(keys: [.init(position: 0, trigger: .shortcut(id))])])
+        var records = ShortcutBindings.Records()
+        let bindings = ShortcutBindings(read: { records }, write: { records = $0 })
+        let saved = bindings.save(draft) { _ in }
+        let layout = bindings.restore(saved)
+        func tap() throws {
+            let press = try XCTUnwrap(driver.button)
+            press(0, true)
+            press(0, false)
+        }
+        runtime.startEditor(configuration: layout, policy: .localShortcuts)
+        try tap()
+        await Task.yield()
+        XCTAssertTrue(calls.isEmpty)
+        runtime.editorCatalog.refresh()
+        try tap()
+        finish?(Data("Local (\(id))".utf8))
+        await Task.yield()
+        runtime.editorCatalog.press(id) { XCTAssertFalse($0) }
+        for policy in [EditorPolicy.strict, .localBuiltIns] {
+            runtime.startEditor(configuration: layout, policy: policy)
+            try tap()
+            await Task.yield()
+        }
+        runtime.startEditor(configuration: layout, policy: .localShortcuts)
+        try tap()
+        runtime.update(configuration: layout)
+        await Task.yield()
+        try tap()
+        try XCTUnwrap(driver.removal)()
+        await Task.yield()
+        XCTAssertFalse(driver.isConnected)
+        XCTAssertEqual(calls, [.list])
+
+        runtime.startEditor(configuration: layout, policy: .localShortcuts)
+        try tap()
+        await Task.yield()
+        XCTAssertEqual(calls, [.list, .run(id)])
+        try tap()
+        runtime.editorCatalog.refresh()
+        finish?(Data())
+        await Task.yield()
+        let stale = try XCTUnwrap(driver.button)
+        runtime.stop()
+        runtime.startEditor(configuration: layout, policy: .localShortcuts)
+        stale(0, true)
+        await Task.yield()
+        XCTAssertEqual(calls, [.list, .run(id)])
+
+        console.withLock { $0 = false }
+        try tap()
+        console.withLock { $0 = true }
+        await Task.yield()
+        XCTAssertFalse(driver.isConnected)
+
+        runtime.startEditor(configuration: layout, policy: .localShortcuts)
+        try tap()
+        var changed = layout
+        changed.settings.deviceModel = "unknown"
+        runtime.update(configuration: changed)
+        await Task.yield()
+        XCTAssertFalse(driver.isConnected)
+        XCTAssertEqual(calls, [.list, .run(id)])
+
+        runtime.startEditor(configuration: layout, policy: .localShortcuts)
+        denyAtSpawn.withLock { $0 = true }
+        try tap()
+        await Task.yield()
+        XCTAssertFalse(driver.isConnected)
+        runtime.editorCatalog.refresh()
+        XCTAssertTrue(runtime.editorCatalog.failed)
+        XCTAssertEqual(calls, [.list, .run(id)])
+    }
+
     @MainActor
     func testEditorLocalBuiltIns() async throws {
         let driver = RecordingDriver(.m18)

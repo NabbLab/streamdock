@@ -51,6 +51,7 @@ final class FirstRunTests: XCTestCase {
             try store.save(.init(pages: [.init(keys: [key])]), to: url)
             let applied = try XCTUnwrap(store.load(from: url).pages.first?.keys.first)
             let allowed = [.none, .native, .switchPage, .sleepDeck].contains(kind)
+            XCTAssertEqual(EditorPolicy.localShortcuts.permitsPhysicalKey(applied), allowed || kind == .shortcut)
             for policy in [EditorPolicy.strict, .localBuiltIns] {
                 XCTAssertEqual(policy.permitsPhysicalKey(applied), allowed)
                 XCTAssertTrue(policy.permitsPhysicalKey(nil))
@@ -64,9 +65,11 @@ final class FirstRunTests: XCTestCase {
         var fields: [String: Any] = [console: true, login: true]
         XCTAssertFalse(EditorPolicy.strict.allows(fields))
         XCTAssertTrue(EditorPolicy.localBuiltIns.allows(fields))
+        XCTAssertTrue(EditorPolicy.localShortcuts.allows(fields))
         fields["CGSSessionScreenIsLocked"] = true
         XCTAssertFalse(EditorPolicy.strict.allows(fields))
         XCTAssertTrue(EditorPolicy.localBuiltIns.allows(fields))
+        XCTAssertTrue(EditorPolicy.localShortcuts.allows(fields))
         fields["CGSSessionScreenIsLocked"] = false
         XCTAssertTrue(EditorPolicy.strict.allows(fields))
         for field in [console, login] {
@@ -75,6 +78,7 @@ final class FirstRunTests: XCTestCase {
                 denied[field] = invalid
                 XCTAssertFalse(EditorPolicy.localBuiltIns.allows(denied))
                 XCTAssertFalse(EditorPolicy.strict.allows(denied))
+                XCTAssertFalse(EditorPolicy.localShortcuts.allows(denied))
             }
         }
     }

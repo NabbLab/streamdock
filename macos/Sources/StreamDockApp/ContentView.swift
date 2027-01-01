@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
 
+    @State private var confirmShortcuts = false
     @State private var confirmLockedUse = false
 
     var body: some View {
@@ -21,10 +22,23 @@ struct ContentView: View {
                 Divider()
             }
             if model.isEditor {
-                if model.connectionPolicy == .localBuiltIns {
+                if model.connectionPolicy == .localShortcuts {
+                    Label("Physical controls and Shortcuts enabled even while locked", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                } else if model.connectionPolicy == .localBuiltIns {
                     Label("Physical controls enabled even while locked", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                 } else if !model.connectionRequested {
+                    Button("Connect with locked controls and Shortcuts…") { confirmShortcuts = true }
+                        .disabled(model.editorLoadFailed || model.isDirty || model.profile == nil)
+                        .alert("Allow Shortcuts while locked?", isPresented: $confirmShortcuts) {
+                            Button("Allow for This Connection", role: .destructive) {
+                                model.toggleConnection(policy: .localShortcuts)
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Anyone at the dock can use built-in controls and run assigned Shortcuts, even while locked or when lock status is unknown. Shortcuts can run scripts, launch apps, access the network and change after selection. Disconnect to revoke access.")
+                        }
                     Button("Connect with locked controls…") { confirmLockedUse = true }
                         .disabled(model.editorLoadFailed || model.isDirty || model.profile == nil)
                         .alert("Allow physical controls while locked?", isPresented: $confirmLockedUse) {

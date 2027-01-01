@@ -273,7 +273,9 @@ public enum StartupMode: String, Sendable {
 }
 
 public extension KeyTrigger.Kind {
-    var availableInEditor: Bool {
+    var availableInEditor: Bool { self == .shortcut || isEditorBuiltIn }
+
+    fileprivate var isEditorBuiltIn: Bool {
         switch self {
         case .none, .native, .switchPage, .sleepDeck: true
         default: false
@@ -292,12 +294,12 @@ private func confirmedConsole(_ fields: [String: Any]) -> Bool {
 }
 
 public enum EditorPolicy: Sendable {
-    case strict, localBuiltIns
+    case strict, localBuiltIns, localShortcuts
 
     func allows(_ fields: [String: Any]) -> Bool {
         switch self {
         case .strict: DeckSession.classify(fields) == .unlocked
-        case .localBuiltIns: confirmedConsole(fields)
+        case .localBuiltIns, .localShortcuts: confirmedConsole(fields)
         }
     }
 
@@ -306,6 +308,7 @@ public enum EditorPolicy: Sendable {
     }
 
     func permitsPhysicalKey(_ key: KeyConfiguration?) -> Bool {
-        key?.trigger.kind.availableInEditor ?? true
+        guard let key else { return true }
+        return key.trigger.kind.isEditorBuiltIn || (self == .localShortcuts && key.trigger.kind == .shortcut)
     }
 }

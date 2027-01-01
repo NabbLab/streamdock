@@ -51,6 +51,7 @@ final class AppModel: ObservableObject {
     private let store = ConfigurationStore()
     private let executor: ActionExecutor
     private let runtime = DeckRuntimeController()
+    var editorCatalog: ShortcutLibrary { runtime.editorCatalog }
     let isEditor: Bool
     private(set) var editorLoadFailed = false
     @Published private(set) var connectionPolicy: EditorPolicy?
@@ -95,7 +96,7 @@ final class AppModel: ObservableObject {
             executor = ActionExecutor(loginShellPath: "", baseEnvironment: [:])
             configurationURL = ConfigurationStore.editorURL
             do {
-                configuration = try store.loadEditor(from: configurationURL)
+                configuration = try ShortcutBindings(layout: configurationURL).restore(store.loadEditor(from: configurationURL))
             } catch {
                 configuration = .init()
                 editorLoadFailed = true
@@ -382,7 +383,7 @@ final class AppModel: ObservableObject {
                   LocalTrial.accepts(configuration) else { return }
         }
         do {
-            if isLive || trialReady {
+            if isEditor || isLive || trialReady {
                 configuration = try ShortcutBindings(layout: configurationURL).save(configuration) {
                     if trialReady {
                         guard let file = LocalTrial.workspace else { throw CocoaError(.fileWriteInvalidFileName) }

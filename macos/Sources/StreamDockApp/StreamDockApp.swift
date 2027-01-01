@@ -187,7 +187,7 @@ struct SettingsView: View {
             if model.isEditor {
                 Section("Offline editor") {
                     Text(model.configurationURL.path).textSelection(.enabled)
-                    Text("Commands, scripts, apps, Shortcuts, login and phone controls are unavailable.")
+                    Text("Physical Shortcuts require separate consent each connection. Direct commands, scripts, apps, login and phone controls are unavailable.")
                 }
             } else {
                 liveSettings
