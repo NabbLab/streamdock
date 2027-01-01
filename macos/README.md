@@ -110,6 +110,8 @@ swift run StreamDockCoreChecks
 The XCTest suite under `Tests/` is available when the project is built with a
 full Xcode installation.
 
+The editor keeps the device picker beside the page title and uses a compact lighting section so the M18 brightness slider fits at the default window size. Smaller windows can still scroll.
+
 ### M18 development candidate
 
 See the [M18 developer notes](../docs/m18-phase-2.md) for the profile contract,

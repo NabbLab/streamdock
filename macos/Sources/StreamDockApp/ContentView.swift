@@ -204,29 +204,41 @@ private struct DeckEditorView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
+        VStack(spacing: 0) {
+            header
+            deckContent
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var header: some View {
+        HStack {
+            Text(model.selectedPage?.name ?? "")
+                .font(.title2.weight(.semibold))
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+            if !model.isHardwareDiagnostic {
+                Picker("Device Model", selection: $model.configuration.settings.deviceModel) {
+                    if model.profile == nil {
+                        Text("Unsupported · Choose a model").tag(model.configuration.settings.deviceModel)
+                    }
+                    ForEach(DeviceProfile.supported) { Text($0.name).tag($0.id) }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .onChange(of: model.configuration.settings.deviceModel) { model.selectedPosition = nil }
+            } else if let profile = model.profile {
+                Text("\((profile.displayPositions.count + profile.columns - 1) / profile.columns) × \(profile.columns)")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 12)
+    }
+
+    private var deckContent: some View {
         ScrollView {
-            VStack(spacing: 18) {
-                HStack {
-                    Text(model.selectedPage?.name ?? "")
-                        .font(.title2.weight(.semibold))
-                        .lineLimit(1)
-                    Spacer()
-                    if let profile = model.profile {
-                        Text("\((profile.displayPositions.count + profile.columns - 1) / profile.columns) × \(profile.columns)")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if !model.isHardwareDiagnostic {
-                    Picker("Device Model", selection: $model.configuration.settings.deviceModel) {
-                        if model.profile == nil {
-                            Text("Unsupported · Choose a model").tag(model.configuration.settings.deviceModel)
-                        }
-                        ForEach(DeviceProfile.supported) { Text($0.name).tag($0.id) }
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .onChange(of: model.configuration.settings.deviceModel) { model.selectedPosition = nil }
-                }
+            VStack(spacing: 14) {
                 if let profile = model.profile {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: profile.columns), spacing: 14) {
                         ForEach(profile.displayPositions, id: \.self) { position in
@@ -249,9 +261,9 @@ private struct DeckEditorView: View {
                     Text("Choose a supported device model and save to connect. Your layout is preserved.")
                 }
             }
-            .padding(24)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 16)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 }
 
@@ -544,7 +556,15 @@ private struct LightingEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) { controls }
+                .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 8) { controls }
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        Group {
             if profile.supportsColor || profile.supportsReset {
                 HStack {
                     Picker("Device lighting", selection: mode) {
