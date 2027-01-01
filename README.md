@@ -74,7 +74,11 @@ open macos/StreamDock.xcodeproj
 
 In Xcode, build the **StreamDock** scheme for **My Mac**. An ordinary launch
 opens an offline editor. To use the selected deck, save the layout and choose
-**Connect** in a confirmed unlocked session. Ordinary mode does not import
+**Connect** in a confirmed unlocked session. Missing lock information blocks
+that default. **Connect with locked controls…** separately allows anyone at the
+deck to navigate, sleep or wake the deck and adjust volume or mute even while
+locked. It requires a confirmed local console login and expires on disconnect.
+Ordinary mode does not import
 legacy configurations or run commands or Shortcuts; see the [native guide](macos/README.md).
 The [M18 trial](docs/m18-phase-2.md) is a separate, workspace-only workflow.
 Do not install an ad-hoc candidate over a working copy.

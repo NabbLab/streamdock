@@ -30,16 +30,10 @@ public enum DeckSession: Sendable {
     }
 
     static func classify(_ fields: [String: Any], localTrial: Bool = false) -> Self {
-        func bit(_ name: String) -> Bool? {
-            guard let value = fields[name], CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID()
-            else { return nil }
-            return value as? Bool
-        }
+        guard confirmedConsole(fields) else { return .unknown }
         // CGSSessionScreenIsLocked is undocumented. Absence never means unlocked.
-        guard bit(kCGSessionOnConsoleKey as String) == true,
-              bit(kCGSessionLoginDoneKey as String) == true else { return .unknown }
         if localTrial { return .trialConsole }
-        guard let locked = bit("CGSSessionScreenIsLocked") else { return .unknown }
+        guard let locked = sessionBit(fields["CGSSessionScreenIsLocked"]) else { return .unknown }
         return locked ? .locked : .unlocked
     }
 
@@ -287,9 +281,31 @@ public extension KeyTrigger.Kind {
     }
 }
 
-extension DeckSession {
-    func permitsEditorPress(received: DeckSession, key: KeyConfiguration?) -> Bool {
-        self == .unlocked && received == .unlocked &&
-            (key?.trigger.kind.availableInEditor ?? true) && permits(.physical, key: key)
+private func sessionBit(_ value: Any?) -> Bool? {
+    guard let value, CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() else { return nil }
+    return value as? Bool
+}
+
+private func confirmedConsole(_ fields: [String: Any]) -> Bool {
+    sessionBit(fields[kCGSessionOnConsoleKey as String]) == true &&
+        sessionBit(fields[kCGSessionLoginDoneKey as String]) == true
+}
+
+public enum EditorPolicy: Sendable {
+    case strict, localBuiltIns
+
+    func allows(_ fields: [String: Any]) -> Bool {
+        switch self {
+        case .strict: DeckSession.classify(fields) == .unlocked
+        case .localBuiltIns: confirmedConsole(fields)
+        }
+    }
+
+    func currentAccess() -> Bool {
+        allows(CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:])
+    }
+
+    func permitsPhysicalKey(_ key: KeyConfiguration?) -> Bool {
+        key?.trigger.kind.availableInEditor ?? true
     }
 }

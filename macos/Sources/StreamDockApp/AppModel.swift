@@ -53,7 +53,8 @@ final class AppModel: ObservableObject {
     private let runtime = DeckRuntimeController()
     let isEditor: Bool
     private(set) var editorLoadFailed = false
-    @Published private(set) var connectionRequested = false
+    @Published private(set) var connectionPolicy: EditorPolicy?
+    var connectionRequested: Bool { connectionPolicy != nil }
     let isHardwareDiagnostic: Bool
     let isShortcutPreview: Bool
     let isLive: Bool
@@ -104,7 +105,7 @@ final class AppModel: ObservableObject {
             selectedPageID = configuration.pages.first?.id
             deviceStatus = editorLoadFailed ? "Offline · layout unreadable" : "Offline"
             runtime.onStatusChange = { [weak self] status in self?.deviceStatus = status }
-            runtime.onEditorAccessLost = { [weak self] in self?.connectionRequested = false }
+            runtime.onEditorAccessLost = { [weak self] in self?.connectionPolicy = nil }
             observeTermination()
             return
         }
@@ -358,10 +359,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func toggleConnection() {
+    func toggleConnection(policy: EditorPolicy = .strict) {
         guard isEditor, !editorLoadFailed else { return }
         if connectionRequested {
-            connectionRequested = false
+            connectionPolicy = nil
             runtime.stop()
             deviceStatus = "Offline"
             return
@@ -370,8 +371,8 @@ final class AppModel: ObservableObject {
             deviceStatus = "Save a supported model first"
             return
         }
-        connectionRequested = true
-        runtime.start(configuration: savedConfiguration, editor: true)
+        connectionPolicy = policy
+        runtime.startEditor(configuration: savedConfiguration, policy: policy)
     }
 
     func save() {

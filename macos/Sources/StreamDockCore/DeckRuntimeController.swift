@@ -242,24 +242,26 @@ public final class DeckRuntimeController {
         self.init(driver: device)
     }
 
-    private let editorSession: @Sendable () -> DeckSession
+    private let editorSession: @Sendable (EditorPolicy) -> Bool
 
     init(driver device: any DeckDriver,
          makeDriver: ((String) -> (any DeckDriver)?)? = nil,
-         editorSession: @escaping @Sendable () -> DeckSession = { .current() }) {
+         editorSession: @escaping @Sendable (EditorPolicy) -> Bool = { $0.currentAccess() }) {
         self.editorSession = editorSession
         self.device = device
         self.makeDriver = makeDriver
     }
 
     private var localTrial = false
-    private var editor = false
+    private var editorPolicy: EditorPolicy?
+    private var lastModeWasEditor = false
+    private var editor: Bool { editorPolicy != nil }
     public var onEditorAccessLost: (() -> Void)?
     private var sessionCheck: Task<Void, Never>?
 
     private func checkAccess() -> Bool {
-        guard editor, editorSession() != .unlocked else { return true }
-        endEditorConnection(status: "Offline · unlock not confirmed")
+        guard let editorPolicy, !editorSession(editorPolicy) else { return true }
+        endEditorConnection(status: editorPolicy == .strict ? "Offline · unlock not confirmed" : "Offline · local login not confirmed")
         return false
     }
 
@@ -270,9 +272,26 @@ public final class DeckRuntimeController {
     }
 
 
-    public func start(configuration: DeckConfiguration, hardwareDiagnostic: Bool = false, localTrial: Bool = false, editor: Bool = false) {
+    public func start(configuration: DeckConfiguration, hardwareDiagnostic: Bool = false,
+                      localTrial: Bool = false, editor: Bool = false) {
+        if editor {
+            startEditor(configuration: configuration)
+        } else {
+            begin(configuration: configuration, hardwareDiagnostic: hardwareDiagnostic,
+                  localTrial: localTrial, editorPolicy: nil)
+        }
+    }
+
+    public func startEditor(configuration: DeckConfiguration, policy: EditorPolicy = .strict) {
+        begin(configuration: configuration, hardwareDiagnostic: false, localTrial: false, editorPolicy: policy)
+    }
+
+    private func begin(configuration: DeckConfiguration, hardwareDiagnostic: Bool,
+                       localTrial: Bool, editorPolicy: EditorPolicy?) {
         endSession()
-        self.editor = editor
+        self.editorPolicy = editorPolicy
+        lastModeWasEditor = editorPolicy != nil
+        let editor = editorPolicy != nil
         guard checkAccess() else { return }
         if editor { activePageIndex = 0 }
         self.localTrial = localTrial
@@ -281,6 +300,7 @@ public final class DeckRuntimeController {
         let id = configuration.settings.deviceModel
         let selected = makeDriver == nil ? device : makeDriver?(id)
         guard let selected, selected.profile.id == id else {
+            if editor { endEditorConnection(status: "Offline · unsupported model"); return }
             onStatusChange?("Unsupported device model · choose a supported model and save")
             return
         }
@@ -295,29 +315,38 @@ public final class DeckRuntimeController {
                 }
             }
         }
+        // Invalidate queued presses immediately, even before MainActor processes removal.
+        let revoked = OSAllocatedUnfairLock(initialState: false)
         device.setButtonHandler { [weak self, editorSession] position, isDown in
             if hardwareDiagnostic, position == 0 {
                 Self.diagnosticEvent(isDown ? "hid_down" : "hid_up")
             }
-            let received: DeckSession = hardwareDiagnostic || !isDown ? .unknown
-                : editor ? editorSession() : .current(localTrial: localTrial)
+            let received: DeckSession = hardwareDiagnostic || !isDown || editor
+                ? .unknown : .current(localTrial: localTrial)
+            if let editorPolicy, !editorSession(editorPolicy) {
+                revoked.withLock { $0 = true }
+            }
             Task { @MainActor in
                 guard let self, self.session == token else { return }
-                if editor, isDown, received != .unlocked {
-                    self.endEditorConnection(status: "Offline · unlock not confirmed")
+                if editor, revoked.withLock({ $0 }) {
+                    self.endEditorConnection(status: "Offline · connection access lost")
                     return
                 }
-                guard !editor || self.device.isConnected else { return }
+                if editor {
+                    guard self.checkAccess() else { return }
+                    guard self.device.isConnected else { self.deviceWasRemoved(); return }
+                }
                 self.handle(position: position, isDown: isDown, received: received)
             }
         }
         device.setRemovalHandler { [weak self] in
+            if editor { revoked.withLock { $0 = true } }
             Task { @MainActor in
                 guard let self, self.session == token else { return }
                 self.deviceWasRemoved()
             }
         }
-        installPowerObservers()
+        installPowerObservers(token: token)
         let heartbeat = DeviceHeartbeat(
             device: device,
             interval: configuration.settings.keepaliveSeconds,
@@ -330,7 +359,7 @@ public final class DeckRuntimeController {
     }
 
     public func stop() {
-        if session != nil, configuration.settings.clearOnExit, !editor || editorSession() == .unlocked {
+        if session != nil, configuration.settings.clearOnExit, editorPolicy.map(editorSession) ?? true {
             try? device.clearAll()
         }
         endSession()
@@ -338,6 +367,7 @@ public final class DeckRuntimeController {
     }
 
     private func endSession() {
+        editorPolicy = nil
         guard session != nil else { return }
         session = nil
         sessionCheck?.cancel()
@@ -357,9 +387,13 @@ public final class DeckRuntimeController {
     }
 
     public func update(configuration: DeckConfiguration) {
-        guard checkAccess() else { return }
+        guard (!lastModeWasEditor || session != nil), checkAccess() else { return }
         flashes.cancelAll()
         let changedModel = self.configuration.settings.deviceModel != configuration.settings.deviceModel
+        if changedModel && editor {
+            endEditorConnection(status: "Offline · model changed")
+            return
+        }
         if changedModel { endSession() }
         let previousPage = activePage
         self.configuration = configuration
@@ -373,7 +407,7 @@ public final class DeckRuntimeController {
             activePageIndex = 0
         }
         if changedModel {
-            start(configuration: configuration, hardwareDiagnostic: hardwareDiagnostic, localTrial: localTrial, editor: editor)
+            start(configuration: configuration, hardwareDiagnostic: hardwareDiagnostic, localTrial: localTrial)
             return
         }
         guard session != nil, device.isConnected, !asleep else { return }
@@ -540,9 +574,8 @@ public final class DeckRuntimeController {
         guard profile.displayPositions.contains(position) || profile.control(at: position) != nil else { return }
         guard pressFilter.accepts(position: position, isDown: isDown) else { return }
         let binding = activePage?.keys.first { $0.position == position }
-        if editor {
-            guard isDown, checkAccess(),
-                  editorSession().permitsEditorPress(received: received, key: asleep ? nil : binding) else { return }
+        if let editorPolicy {
+            guard isDown, editorPolicy.permitsPhysicalKey(asleep ? nil : binding) else { return }
         } else if !hardwareDiagnostic {
             let action = asleep ? nil : binding
             guard received.permits(.physical, key: action),
@@ -705,7 +738,7 @@ public final class DeckRuntimeController {
         }
     }
 
-    private func installPowerObservers() {
+    private func installPowerObservers(token: UUID) {
         guard powerObservers.isEmpty else { return }
         let center = NSWorkspace.shared.notificationCenter
         powerObservers.append(center.addObserver(
@@ -713,14 +746,20 @@ public final class DeckRuntimeController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.systemWillSleep() }
+            MainActor.assumeIsolated {
+                guard self?.session == token else { return }
+                self?.systemWillSleep()
+            }
         })
         powerObservers.append(center.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.systemDidWake() }
+            MainActor.assumeIsolated {
+                guard self?.session == token else { return }
+                self?.systemDidWake()
+            }
         })
     }
 
@@ -748,6 +787,10 @@ public final class DeckRuntimeController {
     }
 
     private func systemDidWake() {
+        if editor {
+            endEditorConnection(status: "Offline after wake · choose Connect to resume")
+            return
+        }
         logger.info("System wake: scheduling fresh HID session")
         onStatusChange?("Mac woke · reconnecting deck")
         scheduleReconnect(after: 1)

@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 @testable import StreamDockCore
 
@@ -50,12 +51,31 @@ final class FirstRunTests: XCTestCase {
             try store.save(.init(pages: [.init(keys: [key])]), to: url)
             let applied = try XCTUnwrap(store.load(from: url).pages.first?.keys.first)
             let allowed = [.none, .native, .switchPage, .sleepDeck].contains(kind)
-            XCTAssertEqual(DeckSession.unlocked.permitsEditorPress(received: .unlocked, key: applied), allowed)
-            for state in [DeckSession.unknown, .locked, .trialConsole] {
-                XCTAssertFalse(state.permitsEditorPress(received: .unlocked, key: applied))
-                XCTAssertFalse(DeckSession.unlocked.permitsEditorPress(received: state, key: applied))
+            for policy in [EditorPolicy.strict, .localBuiltIns] {
+                XCTAssertEqual(policy.permitsPhysicalKey(applied), allowed)
+                XCTAssertTrue(policy.permitsPhysicalKey(nil))
             }
         }
-        XCTAssertTrue(DeckSession.unlocked.permitsEditorPress(received: .unlocked, key: nil))
+    }
+
+    func testEditorRequiresPositiveConsoleAndLogin() {
+        let console = kCGSessionOnConsoleKey as String
+        let login = kCGSessionLoginDoneKey as String
+        var fields: [String: Any] = [console: true, login: true]
+        XCTAssertFalse(EditorPolicy.strict.allows(fields))
+        XCTAssertTrue(EditorPolicy.localBuiltIns.allows(fields))
+        fields["CGSSessionScreenIsLocked"] = true
+        XCTAssertFalse(EditorPolicy.strict.allows(fields))
+        XCTAssertTrue(EditorPolicy.localBuiltIns.allows(fields))
+        fields["CGSSessionScreenIsLocked"] = false
+        XCTAssertTrue(EditorPolicy.strict.allows(fields))
+        for field in [console, login] {
+            for invalid: Any? in [nil, false, NSNumber(value: 1), "true"] {
+                var denied = fields
+                denied[field] = invalid
+                XCTAssertFalse(EditorPolicy.localBuiltIns.allows(denied))
+                XCTAssertFalse(EditorPolicy.strict.allows(denied))
+            }
+        }
     }
 }

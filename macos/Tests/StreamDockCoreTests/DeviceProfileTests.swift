@@ -34,10 +34,76 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
 
 final class DeviceProfileTests: XCTestCase {
     @MainActor
+    func testEditorLocalBuiltIns() async throws {
+        let driver = RecordingDriver(.m18)
+        let console = OSAllocatedUnfairLock(initialState: true)
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { policy in
+            policy.allows([kCGSessionOnConsoleKey as String: console.withLock { $0 },
+                           kCGSessionLoginDoneKey as String: true])
+        })
+        defer { runtime.stop() }
+        var layout = DeckConfiguration(pages: [
+            .init(name: "Home", keys: [.init(position: 0, trigger: .shellCommand(.init(source: "echo forbidden"))),
+                                       .init(position: 1, trigger: .shortcut(UUID())),
+                                       .init(position: 2, trigger: .sleepDeck)]),
+            .init(name: "Other")
+        ])
+        for key in layout.pages[0].keys.prefix(2) {
+            XCTAssertFalse(EditorPolicy.localBuiltIns.permitsPhysicalKey(key))
+        }
+        runtime.onExecutableAction = { _ in XCTFail("Command dispatched") }
+        runtime.start(configuration: layout, editor: true)
+        XCTAssertEqual(driver.connections, 0)
+        runtime.startEditor(configuration: layout, policy: .localBuiltIns)
+        let press = try XCTUnwrap(driver.button)
+        for position in [0, 1, 2, 17] {
+            press(position, true)
+            press(position, false)
+            await Task.yield()
+        }
+        XCTAssertTrue(driver.output.contains("sleep"))
+        XCTAssertTrue(driver.output.contains("wake"))
+        XCTAssertEqual(runtime.activePageName, "Home")
+        press(17, true)
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Other")
+        for loseAtReceipt in [true, false] {
+            runtime.startEditor(configuration: layout, policy: .localBuiltIns)
+            let stale = try XCTUnwrap(driver.button)
+            console.withLock { $0 = !loseAtReceipt }
+            stale(17, true)
+            console.withLock { $0 = loseAtReceipt }
+            await Task.yield()
+            XCTAssertFalse(driver.isConnected)
+            console.withLock { $0 = true }
+            runtime.startEditor(configuration: layout, policy: .localBuiltIns)
+            stale(17, true)
+            await Task.yield()
+            XCTAssertEqual(runtime.activePageName, "Home")
+        }
+        let queued = try XCTUnwrap(driver.button)
+        queued(17, true)
+        try XCTUnwrap(driver.removal)()
+        await Task.yield()
+        XCTAssertFalse(driver.isConnected)
+        XCTAssertEqual(runtime.activePageName, "Home")
+        runtime.startEditor(configuration: layout, policy: .localBuiltIns)
+        let stopped = try XCTUnwrap(driver.button)
+        runtime.stop()
+        runtime.startEditor(configuration: layout, policy: .localBuiltIns)
+        stopped(17, true)
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Home")
+        layout.settings.deviceModel = "unknown"
+        runtime.update(configuration: layout)
+        XCTAssertFalse(driver.isConnected)
+    }
+
+    @MainActor
     func testEditorUsesAppliedLayoutAndRevokesAccess() async throws {
         let driver = RecordingDriver(.m18)
         let state = OSAllocatedUnfairLock(initialState: DeckSession.unknown)
-        let runtime = DeckRuntimeController(driver: driver, editorSession: { state.withLock { $0 } })
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in state.withLock { $0 == .unlocked } })
         defer { runtime.stop() }
         var draft = DeckConfiguration(pages: [
             .init(name: "Home", keys: [.init(position: 17, trigger: .blank(.shellCommand))]),
@@ -68,7 +134,7 @@ final class DeviceProfileTests: XCTestCase {
     func testEditorRevokesOnObservedAccessLossEvenIfUnlockedBeforeDispatch() async throws {
         let driver = RecordingDriver(.m18)
         let state = OSAllocatedUnfairLock(initialState: DeckSession.unlocked)
-        let runtime = DeckRuntimeController(driver: driver, editorSession: { state.withLock { $0 } })
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in state.withLock { $0 == .unlocked } })
         defer { runtime.stop() }
         let layout = DeckConfiguration(pages: [.init(name: "Home"), .init(name: "Other")])
 
@@ -92,7 +158,7 @@ final class DeviceProfileTests: XCTestCase {
     @MainActor
     func testEditorRemovalInvalidatesPressesEvenAfterExplicitReconnect() async throws {
         let driver = RecordingDriver(.m18)
-        let runtime = DeckRuntimeController(driver: driver, editorSession: { .unlocked })
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in true })
         defer { runtime.stop() }
         let layout = DeckConfiguration(pages: [.init(name: "Home"), .init(name: "Other")])
         let revoked = expectation(description: "Editor consent revoked after removal")

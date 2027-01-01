@@ -20,16 +20,21 @@ Mac App Store sandbox.
 Ordinary launch opens an offline editor. Save writes only
 `~/Library/Application Support/NabbLab StreamDock/editor.yaml`. It never imports legacy layouts. Release builds use a separate bundle identifier (`com.nabblab.StreamDock`) and reject developer mode overrides. Use a separate bundle location from any upstream install.
 Select a supported model, save any changes and choose **Connect**. The device uses
-the last saved layout. Changing the saved model disconnects it. After removal,
-system sleep, or loss of an unlocked session, choose **Connect** again. Connection
-consent is not saved across launches.
+the last saved layout. **Connect** requires affirmative unlock at connection and
+on each physical press. The undocumented lock field can be absent. Missing
+information never establishes unlock.
 
-Only page navigation, deck sleep, volume and mute are available. Saving a layout
-never enables commands, scripts, applications or Shortcuts. Ordinary mode has
-no login registration, secrets, shell setup, control socket or phone server.
-Connection and physical presses require an affirmative unlocked session.
-The runtime polls for loss of access and checks again on reconnect and presses.
-The lock field is undocumented and may be absent, leaving the editor offline.
+**Connect with locked controls…** asks for consent for one connection and
+shows a warning while enabled. Anyone at the deck can navigate pages, sleep or
+wake the deck and adjust volume or mute, including while locked or when lock
+information is unavailable. Both policies require affirmative Boolean console
+and login fields. The runtime polls access and checks at receipt and dispatch.
+Disconnect, removal, model changes, Mac sleep or loss of required session
+evidence end access. Reconnect explicitly and confirm again for locked use.
+Consent is never saved.
+
+Neither option enables commands, scripts, applications or Shortcuts. Ordinary
+mode has no login registration, secrets, shell setup, control socket or phone server.
 This is experimental and has not been validated on hardware for this workflow.
 
 Only explicitly enabled legacy live mode in a confirmed unlocked session

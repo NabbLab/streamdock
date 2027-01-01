@@ -4,6 +4,8 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
 
+    @State private var confirmLockedUse = false
+
     var body: some View {
         VStack(spacing: 0) {
             if model.legacyAgentInstalled {
@@ -17,6 +19,21 @@ struct ContentView: View {
                 .padding(10)
                 .background(.yellow.opacity(0.12))
                 Divider()
+            }
+            if model.isEditor {
+                if model.connectionPolicy == .localBuiltIns {
+                    Label("Physical controls enabled even while locked", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                } else if !model.connectionRequested {
+                    Button("Connect with locked controls…") { confirmLockedUse = true }
+                        .disabled(model.editorLoadFailed || model.isDirty || model.profile == nil)
+                        .alert("Allow physical controls while locked?", isPresented: $confirmLockedUse) {
+                            Button("Allow for This Connection") { model.toggleConnection(policy: .localBuiltIns) }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Anyone at the deck can change pages, sleep or wake the deck, and change volume or mute even when this Mac is locked or lock status is unavailable. Disconnect to revoke access.")
+                        }
+                }
             }
             HStack(spacing: 12) {
                 DeviceStatusPill(status: model.deviceStatus)
