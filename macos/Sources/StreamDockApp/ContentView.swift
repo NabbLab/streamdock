@@ -203,14 +203,6 @@ private struct PageSidebar: View {
 private struct DeckEditorView: View {
     @EnvironmentObject private var model: AppModel
 
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            deckContent
-        }
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
     private var header: some View {
         HStack {
             Text(model.selectedPage?.name ?? "")
@@ -232,13 +224,12 @@ private struct DeckEditorView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 12)
     }
 
-    private var deckContent: some View {
+    var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                header
                 if let profile = model.profile {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: profile.columns), spacing: 14) {
                         ForEach(profile.displayPositions, id: \.self) { position in
@@ -262,8 +253,10 @@ private struct DeckEditorView: View {
                 }
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 16)
+            .padding(.top, 56)
+            .padding(.bottom, 12)
         }
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }
 
