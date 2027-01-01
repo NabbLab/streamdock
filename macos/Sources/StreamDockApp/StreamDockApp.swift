@@ -144,7 +144,7 @@ private struct MenuBarContent: View {
                     NSApp.activate(ignoringOtherApps: true)
                     model.isShowingSecrets = true
                 }
-                .disabled(model.isShortcutPreview || model.isLocalTrial)
+                .disabled(model.isShortcutPreview || model.isLocalTrial || model.isEditor)
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }
             }
@@ -180,10 +180,26 @@ struct SettingsView: View {
                 .accessibilityIdentifier("screen-off-picker")
 
                 Button("Save Configuration") { model.save() }
-                    .disabled(!model.isDirty)
+                    .disabled(!model.isDirty || model.editorLoadFailed || model.isHardwareDiagnostic)
                     .accessibilityIdentifier("settings-save-button")
             }
 
+            if model.isEditor {
+                Section("Offline editor") {
+                    Text(model.configurationURL.path).textSelection(.enabled)
+                    Text("Commands, scripts, apps, Shortcuts, login and phone controls are unavailable.")
+                }
+            } else {
+                liveSettings
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+    }
+
+    @ViewBuilder
+    private var liveSettings: some View {
+        Group {
             Section("Application") {
                 Toggle("Launch StreamDock at login", isOn: $settings.launchAtLogin)
                     .disabled(!model.isLive)
@@ -234,8 +250,6 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
-        .padding()
     }
 
     private var brightness: Binding<Double> {

@@ -1,3 +1,4 @@
+import os
 import AppKit
 import IOKit.hid
 import XCTest
@@ -14,7 +15,8 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
     var removal: StreamDockHIDDevice.RemovalHandler?
 
     init(_ profile: DeviceProfile) { self.profile = profile }
-    func setButtonHandler(_ handler: StreamDockHIDDevice.ButtonHandler?) {}
+    var button: StreamDockHIDDevice.ButtonHandler?
+    func setButtonHandler(_ handler: StreamDockHIDDevice.ButtonHandler?) { button = handler }
     func setRemovalHandler(_ handler: StreamDockHIDDevice.RemovalHandler?) { removal = handler }
     func connect() { connections += 1; isConnected = true }
     func disconnect() { isConnected = false }
@@ -31,6 +33,89 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
 }
 
 final class DeviceProfileTests: XCTestCase {
+    @MainActor
+    func testEditorUsesAppliedLayoutAndRevokesAccess() async throws {
+        let driver = RecordingDriver(.m18)
+        let state = OSAllocatedUnfairLock(initialState: DeckSession.unknown)
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { state.withLock { $0 } })
+        defer { runtime.stop() }
+        var draft = DeckConfiguration(pages: [
+            .init(name: "Home", keys: [.init(position: 17, trigger: .blank(.shellCommand))]),
+            .init(name: "Other")
+        ])
+        runtime.onExecutableAction = { _ in XCTFail("Editor dispatched a command") }
+        runtime.start(configuration: draft, editor: true)
+        XCTAssertEqual(driver.connections, 0)
+        state.withLock { $0 = .unlocked }
+        runtime.start(configuration: draft, editor: true)
+        let press = try XCTUnwrap(driver.button)
+        draft.pages[0].keys[0].trigger = .switchPage("next")
+        press(17, true)
+        press(17, false)
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Home")
+        runtime.update(configuration: draft)
+        press(17, true)
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Other")
+        state.withLock { $0 = .locked }
+        runtime.update(configuration: draft)
+        XCTAssertFalse(driver.isConnected)
+        XCTAssertNil(driver.button)
+    }
+
+    @MainActor
+    func testEditorRevokesOnObservedAccessLossEvenIfUnlockedBeforeDispatch() async throws {
+        let driver = RecordingDriver(.m18)
+        let state = OSAllocatedUnfairLock(initialState: DeckSession.unlocked)
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { state.withLock { $0 } })
+        defer { runtime.stop() }
+        let layout = DeckConfiguration(pages: [.init(name: "Home"), .init(name: "Other")])
+
+        for denied: DeckSession in [.locked, .unknown] {
+            let revoked = expectation(description: "Editor consent revoked")
+            runtime.onEditorAccessLost = { revoked.fulfill() }
+            runtime.start(configuration: layout, editor: true)
+            let press = try XCTUnwrap(driver.button)
+            state.withLock { $0 = denied }
+            press(17, true)
+            state.withLock { $0 = .unlocked }
+            await fulfillment(of: [revoked], timeout: 1)
+            XCTAssertFalse(driver.isConnected)
+            XCTAssertNil(driver.button)
+            XCTAssertNil(driver.removal)
+            XCTAssertEqual(runtime.activePageName, "Home")
+        }
+        XCTAssertEqual(driver.connections, 2)
+    }
+
+    @MainActor
+    func testEditorRemovalInvalidatesPressesEvenAfterExplicitReconnect() async throws {
+        let driver = RecordingDriver(.m18)
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { .unlocked })
+        defer { runtime.stop() }
+        let layout = DeckConfiguration(pages: [.init(name: "Home"), .init(name: "Other")])
+        let revoked = expectation(description: "Editor consent revoked after removal")
+        runtime.onEditorAccessLost = { revoked.fulfill() }
+        runtime.start(configuration: layout, editor: true)
+        let oldPress = try XCTUnwrap(driver.button)
+        let oldRemoval = try XCTUnwrap(driver.removal)
+        oldRemoval()
+        await fulfillment(of: [revoked], timeout: 1)
+        XCTAssertFalse(driver.isConnected)
+        XCTAssertNil(driver.button)
+        XCTAssertEqual(driver.connections, 1)
+        runtime.start(configuration: layout, editor: true)
+        oldPress(17, true)
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Home")
+        XCTAssertEqual(driver.connections, 2)
+        let currentPress = try XCTUnwrap(driver.button)
+        currentPress(17, true)
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Other")
+    }
+
     func testOnlyOneExactVendorCollectionIsAccepted() {
         let usb = DeviceProfile.m18.usb
         let fields = [kIOHIDVendorIDKey as String: 0x5548,

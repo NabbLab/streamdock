@@ -72,8 +72,10 @@ From a clone of this repository, open the project:
 open macos/StreamDock.xcodeproj
 ```
 
-In Xcode, build the **StreamDock** scheme for **My Mac**. A plain launch of
-this checkout does not start HID; developer live use requires explicit opt-in.
+In Xcode, build the **StreamDock** scheme for **My Mac**. An ordinary launch
+opens an offline editor. To use the selected deck, save the layout and choose
+**Connect** in a confirmed unlocked session. Ordinary mode does not import
+legacy configurations or run commands or Shortcuts; see the [native guide](macos/README.md).
 The [M18 trial](docs/m18-phase-2.md) is a separate, workspace-only workflow.
 Do not install an ad-hoc candidate over a working copy.
 
@@ -83,7 +85,7 @@ To build and verify a Release candidate without installing it:
 bash scripts/package-macos-candidate.sh .build/my-macos-candidate
 ```
 
-When legacy live mode is explicitly enabled, StreamDock imports the first existing YAML or legacy TOML
+When Debug-only legacy live mode is explicitly enabled, StreamDock imports the first existing YAML or legacy TOML
 configuration it finds under `~/.config/streamdock/`. It then stores the native
 configuration at `~/Library/Application Support/StreamDock/config.yaml`.
 

@@ -51,6 +51,9 @@ final class AppModel: ObservableObject {
     private let store = ConfigurationStore()
     private let executor: ActionExecutor
     private let runtime = DeckRuntimeController()
+    let isEditor: Bool
+    private(set) var editorLoadFailed = false
+    @Published private(set) var connectionRequested = false
     let isHardwareDiagnostic: Bool
     let isShortcutPreview: Bool
     let isLive: Bool
@@ -71,20 +74,47 @@ final class AppModel: ObservableObject {
         // Keychain-backed secrets) so runs are hermetic and prompt-free.
         let environment = ProcessInfo.processInfo.environment
         #if DEBUG
-        isShortcutPreview = environment["STREAMDOCK_SHORTCUT_PREVIEW"] == "1"
+        let login = TrialLogin.startup(environment)
+        let mode = StartupMode.resolve(login ?? environment)
+        #else
+        let login: [String: String]? = nil
+        let mode = StartupMode.resolve(environment, allowDeveloperModes: false)
+        #endif
+        isEditor = mode == .editor
+        #if DEBUG
+        isShortcutPreview = mode == .preview
         #else
         isShortcutPreview = false
         #endif
-        let login = TrialLogin.startup(environment)
         isBackgroundTrial = login != nil
-        isLocalTrial = login != nil || !isShortcutPreview && environment["STREAMDOCK_LOCAL_TRIAL"] == "1"
-        if isShortcutPreview {
+        isLocalTrial = mode == .trial
+        if isEditor {
+            isLive = false
+            isHardwareDiagnostic = false
+            executor = ActionExecutor(loginShellPath: "", baseEnvironment: [:])
+            configurationURL = ConfigurationStore.editorURL
+            do {
+                configuration = try store.loadEditor(from: configurationURL)
+            } catch {
+                configuration = .init()
+                editorLoadFailed = true
+                executionError = "Repair editor.yaml and relaunch. " + error.localizedDescription
+            }
+            savedConfiguration = configuration
+            selectedPageID = configuration.pages.first?.id
+            deviceStatus = editorLoadFailed ? "Offline · layout unreadable" : "Offline"
+            runtime.onStatusChange = { [weak self] status in self?.deviceStatus = status }
+            runtime.onEditorAccessLost = { [weak self] in self?.connectionRequested = false }
+            observeTermination()
+            return
+        }
+        if isShortcutPreview || mode == .blocked || mode == .preview {
             isHardwareDiagnostic = true
             isLive = false
             executor = ActionExecutor(baseEnvironment: [:])
             configurationURL = URL(fileURLWithPath: "/dev/null")
             configuration = .init()
-            deviceStatus = "Shortcut preview · no device or actions"
+            deviceStatus = isShortcutPreview ? "Shortcut preview · no device or actions" : "Invalid startup options · disabled"
             return
         }
         if isLocalTrial {
@@ -118,9 +148,8 @@ final class AppModel: ObservableObject {
         legacyAgentInstalled = FileManager.default.fileExists(
             atPath: NSString(string: "~/Library/LaunchAgents/com.streamdock.run.plist").expandingTildeInPath
         )
-        let isUITesting = environment["STREAMDOCK_UI_TESTING"] == "1"
-        let requestedLive = environment["STREAMDOCK_ENABLE_LIVE"] == "1"
-            && environment["STREAMDOCK_HARDWARE_DIAGNOSTIC"] == nil
+        let isUITesting = mode == .fixture
+        let requestedLive = mode == .live
         let liveCanStart = requestedLive && DeckSession.current() == .unlocked
         isHardwareDiagnostic = !isUITesting && (
             !liveCanStart
@@ -140,8 +169,8 @@ final class AppModel: ObservableObject {
                 deviceStatus = "Live mode blocked: unlocked session not confirmed"
                 return
             }
-            deviceStatus = "Diagnostic fixture rejected; HID not started"
-            guard environment["STREAMDOCK_HARDWARE_DIAGNOSTIC"] == "1", path.hasPrefix("/"),
+            deviceStatus = mode == .blocked ? "Startup options rejected · offline" : "Diagnostic fixture rejected; HID not started"
+            guard mode == .diagnostic, path.hasPrefix("/"),
                   let fixture = try? store.load(from: configurationURL),
                   fixture.settings.environmentFile == nil,
                   !fixture.settings.webServerEnabled,
@@ -329,8 +358,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func toggleConnection() {
+        guard isEditor, !editorLoadFailed else { return }
+        if connectionRequested {
+            connectionRequested = false
+            runtime.stop()
+            deviceStatus = "Offline"
+            return
+        }
+        guard savedConfiguration.settings.profile != nil, !isDirty else {
+            deviceStatus = "Save a supported model first"
+            return
+        }
+        connectionRequested = true
+        runtime.start(configuration: savedConfiguration, editor: true)
+    }
+
     func save() {
-        guard !isHardwareDiagnostic, !isLive || DeckSession.current().permits(.inspector) else { return }
+        guard !editorLoadFailed, !isHardwareDiagnostic, !isLive || DeckSession.current().permits(.inspector) else { return }
         if isLocalTrial {
             guard trialReady, DeckSession.current(localTrial: true) == .trialConsole,
                   LocalTrial.accepts(configuration) else { return }
@@ -349,7 +394,15 @@ final class AppModel: ObservableObject {
                 try store.save(configuration, to: configurationURL)
                 configuration = configuration.upgraded()
             }
+            let changedModel = savedConfiguration.settings.deviceModel != configuration.settings.deviceModel
             savedConfiguration = configuration
+            if isEditor {
+                if connectionRequested {
+                    if changedModel { toggleConnection() }
+                    else { runtime.update(configuration: savedConfiguration) }
+                }
+                return
+            }
             importedFrom = nil
             if trialReady {
                 runtime.update(configuration: configuration)

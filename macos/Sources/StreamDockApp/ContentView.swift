@@ -20,6 +20,13 @@ struct ContentView: View {
             }
             HStack(spacing: 12) {
                 DeviceStatusPill(status: model.deviceStatus)
+                if model.isEditor {
+                    Button(model.connectionRequested ? "Disconnect" : "Connect") {
+                        model.toggleConnection()
+                    }
+                    .disabled(!model.connectionRequested && (model.editorLoadFailed || model.isDirty || model.profile == nil))
+                    .help("Save changes before connecting. Only navigation, sleep and audio controls are available.")
+                }
                 Spacer()
                 Toggle("Button press indicator", isOn: $model.configuration.settings.pressFlash)
                     .help("Briefly outline LCD key presses in green on all pages")
@@ -33,7 +40,7 @@ struct ContentView: View {
                 Button("Save") { model.save() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut("s")
-                    .disabled(!model.isDirty || model.isHardwareDiagnostic)
+                    .disabled(!model.isDirty || model.isHardwareDiagnostic || model.editorLoadFailed)
             }
             .padding(10)
             Divider()
@@ -49,7 +56,7 @@ struct ContentView: View {
             }
         }
         .toolbar {
-            if !model.isLocalTrial {
+            if !model.isLocalTrial && !model.isEditor {
                 Button("Secrets", systemImage: "key.horizontal") {
                     model.isShowingSecrets = true
                 }
@@ -57,7 +64,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $model.isShowingSecrets) {
-            if !model.isLocalTrial { SecretsView().environmentObject(model) }
+            if !model.isLocalTrial && !model.isEditor { SecretsView().environmentObject(model) }
         }
         .onAppear {
             // UI tests synthesize real mouse drags, which miss when the saved

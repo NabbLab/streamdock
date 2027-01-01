@@ -73,7 +73,7 @@ The adapter checks the last explicit refresh and invokes [Apple’s Shortcuts CL
 
 ## Development verification
 
-For a synthetic picker walkthrough, quit any open StreamDock instance and open the local Debug app with `open -a /absolute/path/to/StreamDock.app --env STREAMDOCK_SHORTCUT_PREVIEW=1 --env STREAMDOCK_ENABLE_LIVE=0`. Choose **Load Sample Shortcuts**, select a sample, and use **Simulate Press**. This Debug-only mode takes precedence over the live and hardware diagnostic flags. It uses the real picker with an in-memory catalog and does not use USB, call Apple Shortcuts, execute actions, or save app configuration. Closing and reopening resets the sample selection.
+For a synthetic picker walkthrough, quit any open StreamDock instance and open the local Debug app with `open -a /absolute/path/to/StreamDock.app --env STREAMDOCK_SHORTCUT_PREVIEW=1`. Choose **Load Sample Shortcuts**, select a sample, and use **Simulate Press**. Do not combine developer mode flags; ambiguous startup options are refused. Preview uses the real picker with an in-memory catalog and does not use USB, call Apple Shortcuts, execute actions, or save app configuration. Closing and reopening resets the sample selection.
 
 Use synthetic listings and mock launches only. With full Xcode selected, the parent can build Debug without launching and run the suite excluding the two process-starting caffeinate tests.
 

@@ -242,15 +242,39 @@ public final class DeckRuntimeController {
         self.init(driver: device)
     }
 
-    init(driver device: any DeckDriver, makeDriver: ((String) -> (any DeckDriver)?)? = nil) {
+    private let editorSession: @Sendable () -> DeckSession
+
+    init(driver device: any DeckDriver,
+         makeDriver: ((String) -> (any DeckDriver)?)? = nil,
+         editorSession: @escaping @Sendable () -> DeckSession = { .current() }) {
+        self.editorSession = editorSession
         self.device = device
         self.makeDriver = makeDriver
     }
 
     private var localTrial = false
+    private var editor = false
+    public var onEditorAccessLost: (() -> Void)?
+    private var sessionCheck: Task<Void, Never>?
 
-    public func start(configuration: DeckConfiguration, hardwareDiagnostic: Bool = false, localTrial: Bool = false) {
+    private func checkAccess() -> Bool {
+        guard editor, editorSession() != .unlocked else { return true }
+        endEditorConnection(status: "Offline · unlock not confirmed")
+        return false
+    }
+
+    private func endEditorConnection(status: String) {
         endSession()
+        onEditorAccessLost?()
+        onStatusChange?(status)
+    }
+
+
+    public func start(configuration: DeckConfiguration, hardwareDiagnostic: Bool = false, localTrial: Bool = false, editor: Bool = false) {
+        endSession()
+        self.editor = editor
+        guard checkAccess() else { return }
+        if editor { activePageIndex = 0 }
         self.localTrial = localTrial
         self.configuration = configuration
         self.hardwareDiagnostic = hardwareDiagnostic
@@ -263,13 +287,27 @@ public final class DeckRuntimeController {
         device = selected
         let token = UUID()
         session = token
-        device.setButtonHandler { [weak self] position, isDown in
+        if editor {
+            sessionCheck = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                    guard self?.session == token, self?.checkAccess() == true else { return }
+                }
+            }
+        }
+        device.setButtonHandler { [weak self, editorSession] position, isDown in
             if hardwareDiagnostic, position == 0 {
                 Self.diagnosticEvent(isDown ? "hid_down" : "hid_up")
             }
-            let received: DeckSession = hardwareDiagnostic || !isDown ? .unknown : .current(localTrial: localTrial)
+            let received: DeckSession = hardwareDiagnostic || !isDown ? .unknown
+                : editor ? editorSession() : .current(localTrial: localTrial)
             Task { @MainActor in
                 guard let self, self.session == token else { return }
+                if editor, isDown, received != .unlocked {
+                    self.endEditorConnection(status: "Offline · unlock not confirmed")
+                    return
+                }
+                guard !editor || self.device.isConnected else { return }
                 self.handle(position: position, isDown: isDown, received: received)
             }
         }
@@ -292,7 +330,9 @@ public final class DeckRuntimeController {
     }
 
     public func stop() {
-        if session != nil, configuration.settings.clearOnExit { try? device.clearAll() }
+        if session != nil, configuration.settings.clearOnExit, !editor || editorSession() == .unlocked {
+            try? device.clearAll()
+        }
         endSession()
         onStatusChange?("Stopped")
     }
@@ -300,6 +340,8 @@ public final class DeckRuntimeController {
     private func endSession() {
         guard session != nil else { return }
         session = nil
+        sessionCheck?.cancel()
+        sessionCheck = nil
         flashes.cancelAll()
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -315,6 +357,7 @@ public final class DeckRuntimeController {
     }
 
     public func update(configuration: DeckConfiguration) {
+        guard checkAccess() else { return }
         flashes.cancelAll()
         let changedModel = self.configuration.settings.deviceModel != configuration.settings.deviceModel
         if changedModel { endSession() }
@@ -330,7 +373,7 @@ public final class DeckRuntimeController {
             activePageIndex = 0
         }
         if changedModel {
-            start(configuration: configuration, hardwareDiagnostic: hardwareDiagnostic, localTrial: localTrial)
+            start(configuration: configuration, hardwareDiagnostic: hardwareDiagnostic, localTrial: localTrial, editor: editor)
             return
         }
         guard session != nil, device.isConnected, !asleep else { return }
@@ -448,7 +491,7 @@ public final class DeckRuntimeController {
     }
 
     private func connectIfNeeded() {
-        guard session != nil else { return }
+        guard session != nil, checkAccess() else { return }
         reconnectTask?.cancel()
         reconnectTask = nil
         guard !device.isConnected else {
@@ -473,15 +516,18 @@ public final class DeckRuntimeController {
             heartbeat?.connected()
             logger.info("Runtime connection initialized")
         } catch HIDDeviceError.ambiguousDevice {
+            if editor { endEditorConnection(status: "Multiple matching devices · connect only one"); return }
             heartbeat?.pause()
             onStatusChange?("Multiple matching devices · connect only one")
             scheduleReconnect(after: 2)
         } catch HIDDeviceError.deviceNotFound {
+            if editor { endEditorConnection(status: "Device not connected · choose Connect to retry"); return }
             heartbeat?.pause()
             device.disconnect()
             onStatusChange?("Device not connected · retrying")
             scheduleReconnect(after: 2)
         } catch {
+            if editor { endEditorConnection(status: "Connection failed · choose Connect to retry"); return }
             heartbeat?.pause()
             device.disconnect()
             report(error)
@@ -494,7 +540,10 @@ public final class DeckRuntimeController {
         guard profile.displayPositions.contains(position) || profile.control(at: position) != nil else { return }
         guard pressFilter.accepts(position: position, isDown: isDown) else { return }
         let binding = activePage?.keys.first { $0.position == position }
-        if !hardwareDiagnostic {
+        if editor {
+            guard isDown, checkAccess(),
+                  editorSession().permitsEditorPress(received: received, key: asleep ? nil : binding) else { return }
+        } else if !hardwareDiagnostic {
             let action = asleep ? nil : binding
             guard received.permits(.physical, key: action),
                   DeckSession.current(localTrial: localTrial).permits(.physical, key: action) else { return }
@@ -620,6 +669,10 @@ public final class DeckRuntimeController {
     }
 
     private func beginRecovery(status: String, reconnectAfter delay: TimeInterval) {
+        if editor {
+            endEditorConnection(status: "Connection lost · choose Connect to retry")
+            return
+        }
         flashes.cancelAll()
         restoreSleepAfterReconnect = restoreSleepAfterReconnect || asleep
         asleep = false
@@ -678,6 +731,10 @@ public final class DeckRuntimeController {
     }
 
     private func systemWillSleep() {
+        if editor {
+            endEditorConnection(status: "Offline after sleep · choose Connect to resume")
+            return
+        }
         flashes.cancelAll()
         logger.info("System sleep: closing HID session")
         restoreSleepAfterReconnect = restoreSleepAfterReconnect || asleep

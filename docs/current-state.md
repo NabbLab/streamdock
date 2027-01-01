@@ -12,6 +12,6 @@ Start with [README](../README.md) and the [native architecture and build guide](
 
 - Extend verification on the M18 before broadening compatibility claims. New profiles require documented wire behavior, automated coverage and physical validation.
 - Explore [read-only model suggestions](m18-phase-2.md#read-only-discovery-plan). Keep manual selection and require confirmation for ambiguous matches. Automatic model detection is not implemented.
-- Improve normal first-run use: offline editing, explicit hardware enablement, and a separate trust decision for imported executable actions. Trial modes are not a supported installation or a production authorization model. See the [release process](releases.md) for verification and distribution requirements.
+- Validate the new offline editor and explicit connection on a clean Mac and an M18. Ordinary mode does not import or run executable actions; trial modes are not a supported installation or a production authorization model. See the [release process](releases.md) for verification and distribution requirements.
 
 Keep this note about contributor-relevant behavior, verification and roadmap. Do not include live trial paths or recovery state, private coordination, personal layouts, credentials, or raw operational evidence.

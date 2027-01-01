@@ -17,7 +17,21 @@ Arbitrary user-authored Python and shell execution, user-selected scripts, and
 direct HID access are core product features and are not compatible with a normal
 Mac App Store sandbox.
 
-An ordinary launch does not acquire the device or start executable actions.
+Ordinary launch opens an offline editor. Save writes only
+`~/Library/Application Support/NabbLab StreamDock/editor.yaml`. It never imports legacy layouts. Release builds use a separate bundle identifier (`com.nabblab.StreamDock`) and reject developer mode overrides. Use a separate bundle location from any upstream install.
+Select a supported model, save any changes and choose **Connect**. The device uses
+the last saved layout. Changing the saved model disconnects it. After removal,
+system sleep, or loss of an unlocked session, choose **Connect** again. Connection
+consent is not saved across launches.
+
+Only page navigation, deck sleep, volume and mute are available. Saving a layout
+never enables commands, scripts, applications or Shortcuts. Ordinary mode has
+no login registration, secrets, shell setup, control socket or phone server.
+Connection and physical presses require an affirmative unlocked session.
+The runtime polls for loss of access and checks again on reconnect and presses.
+The lock field is undocumented and may be absent, leaving the editor offline.
+This is experimental and has not been validated on hardware for this workflow.
+
 Only explicitly enabled legacy live mode in a confirmed unlocked session
 uses the following import path; it is not a supported first-run workflow.
 In that mode, the app imports the first existing configuration it finds under
@@ -35,7 +49,7 @@ middle = first page, right = next page**. A key configured at one of those
 positions overrides the built-in binding. In the M18 profile, the editor shows
 the LCD grid and a separate row for the screenless controls.
 
-## Phone controls
+## Phone controls (legacy live mode)
 
 Open **Settings → Phone Controls**, enable the local web server, choose a port,
 and save the configuration. Open the displayed URL from a phone on
@@ -46,7 +60,7 @@ The server is disabled by default. It listens on the Mac's local network
 interfaces when enabled, and a web press has the same power as a physical key,
 including launching configured commands. Only enable it on a network you trust.
 
-## Environment secrets
+## Environment secrets (legacy live mode)
 
 Keys, commands, and scripts frequently need tokens (`HA_TOKEN`, `OPENAI_API_KEY`,
 …). Open **Secrets** from the editor toolbar (the key icon) or the menu-bar
@@ -79,6 +93,6 @@ full Xcode installation.
 See the [M18 developer notes](../docs/m18-phase-2.md) for the profile contract,
 isolated test modes, and hardware validation limits.
 
-System Volume Control supports `mute`, `volumeUp` and `volumeDown`. Mute uses default-output readback. Only these native actions support per-key locked opt-in, off by default. Legacy native `light` and `fan` decode to No Action.
+System Volume Control supports `mute`, `volumeUp` and `volumeDown`. Mute uses default-output readback. In legacy live mode only, these native actions support per-key locked opt-in, off by default. Legacy native `light` and `fan` decode to No Action.
 
-Run Shortcut requires a confirmed unlocked session and a physical press. Use Refresh Shortcuts in the inspector, select a unique name and save. Save keeps the UUID in local UserDefaults and only an opaque token in YAML. Refresh after restarting to enable saved selections. Other Macs require local selection. Duplicate names are unavailable until renamed and refreshed.
+In legacy live mode, Run Shortcut requires a confirmed unlocked session and a physical press. Use Refresh Shortcuts in the inspector, select a unique name and save. Save keeps the UUID in local UserDefaults and only an opaque token in YAML. Refresh after restarting to enable saved selections. Other Macs require local selection. Duplicate names are unavailable until renamed and refreshed.

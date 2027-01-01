@@ -22,7 +22,7 @@ struct KeyInspectorView: View {
                             }
                         )) {
                             Text("Default · \(button.defaultTitle)").tag(KeyTrigger.Kind?.none)
-                            ForEach(KeyTrigger.Kind.allCases.filter { !model.isLocalTrial || $0.supportsLocalTrial }) { kind in
+                            ForEach(KeyTrigger.Kind.allCases.filter { model.isEditor ? $0.availableInEditor : !model.isLocalTrial || $0.supportsLocalTrial }) { kind in
                                 Text(kind.displayName).tag(Optional(kind))
                             }
                         }
@@ -74,11 +74,15 @@ private struct InspectorForm: View {
 
                 Section("On Press") {
                     Picker("Action", selection: triggerKind) {
-                        ForEach(KeyTrigger.Kind.allCases.filter { !model.isLocalTrial || $0.supportsLocalTrial }) { kind in
+                        ForEach(KeyTrigger.Kind.allCases.filter { model.isEditor ? $0.availableInEditor : !model.isLocalTrial || $0.supportsLocalTrial }) { kind in
                             Text(kind.displayName).tag(kind)
                         }
                     }
-                    ActionEditor(key: $key)
+                    if model.isEditor && !key.trigger.kind.availableInEditor {
+                        Text("This action is unavailable. Choose a built-in action.")
+                    } else {
+                        ActionEditor(key: $key)
+                    }
                 }
 
                 if model.profile?.control(at: key.position) == nil {
@@ -93,7 +97,7 @@ private struct InspectorForm: View {
             }
             .formStyle(.grouped)
 
-            if !model.isLocalTrial {
+            if !model.isLocalTrial && !model.isEditor {
                 Divider()
                 executionPanel
             }
@@ -249,7 +253,7 @@ private struct ActionEditor: View {
             )) {
                 ForEach(NativeAction.allCases, id: \.self) { Text($0.title).tag($0) }
             }
-            if !model.isLocalTrial { Toggle("Allow when locked", isOn: $key.allowWhenLocked) }
+            if !model.isLocalTrial && !model.isEditor { Toggle("Allow when locked", isOn: $key.allowWhenLocked) }
         case .none:
             Text(model.profile?.control(at: key.position) == nil ? "This key only displays its face." : "Default paging is disabled.")
                 .foregroundStyle(.secondary)

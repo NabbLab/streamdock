@@ -30,6 +30,17 @@ public struct ConfigurationStore: Sendable {
         applicationSupportURL.appendingPathComponent("config.yaml")
     }
 
+    public static var editorURL: URL {
+        applicationSupportURL.deletingLastPathComponent()
+            .appendingPathComponent("NabbLab StreamDock", isDirectory: true)
+            .appendingPathComponent("editor.yaml")
+    }
+
+    public func loadEditor(from url: URL) throws -> DeckConfiguration {
+        do { return try load(from: url) }
+        catch CocoaError.fileReadNoSuchFile { return .init() }
+    }
+
     public static var legacyConfigurationURLs: [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return [

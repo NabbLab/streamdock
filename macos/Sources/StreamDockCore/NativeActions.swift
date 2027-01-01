@@ -108,10 +108,7 @@ public enum LocalTrial {
         public func loginEnvironment(environment: [String: String],
                                      consent: @autoclosure () -> [String: String]?,
                                      serviceEnabled: @autoclosure () -> Bool) -> [String: String]? {
-            let explicit = ["STREAMDOCK_SHORTCUT_PREVIEW", "STREAMDOCK_UI_TESTING",
-                            "STREAMDOCK_HARDWARE_DIAGNOSTIC", "STREAMDOCK_ENABLE_LIVE",
-                            "STREAMDOCK_LOCAL_TRIAL", "STREAMDOCK_CONFIG_PATH"]
-            guard explicit.allSatisfy({ environment[$0] == nil }),
+            guard StartupMode.resolve(environment) == .editor,
                   consent() == loginIdentity, serviceEnabled() else { return nil }
             return ["STREAMDOCK_LOCAL_TRIAL": "1", "STREAMDOCK_CONFIG_PATH": url.path]
         }
@@ -259,4 +256,40 @@ private struct DefaultOutput: OutputDevice {
 public func childEnvironment(_ source: [String: String]) -> [String: String] {
     source.filter { !["STREAMDOCK_LIGHT_WEBHOOK", "STREAMDOCK_FAN_WEBHOOK", "STREAMDOCK_ENABLE_LIVE",
                        "STREAMDOCK_LOCAL_TRIAL"].contains($0.key) }
+}
+
+public enum StartupMode: String, Sendable {
+    case editor, blocked
+    case trial = "STREAMDOCK_LOCAL_TRIAL"
+    case preview = "STREAMDOCK_SHORTCUT_PREVIEW"
+    case fixture = "STREAMDOCK_UI_TESTING"
+    case diagnostic = "STREAMDOCK_HARDWARE_DIAGNOSTIC"
+    case live = "STREAMDOCK_ENABLE_LIVE"
+
+    public static func resolve(_ environment: [String: String], allowDeveloperModes: Bool = true) -> Self {
+        var flags = environment.filter { $0.key.hasPrefix("STREAMDOCK_") }
+        let path = flags.removeValue(forKey: "STREAMDOCK_CONFIG_PATH")
+        if flags.isEmpty && path == nil { return .editor }
+        guard allowDeveloperModes, flags.count == 1, let flag = flags.first, flag.value == "1",
+              let mode = Self(rawValue: flag.key) else { return .blocked }
+        if mode == .preview { return path == nil ? mode : .blocked }
+        if mode == .live && path == nil { return mode }
+        return path?.hasPrefix("/") == true ? mode : .blocked
+    }
+}
+
+public extension KeyTrigger.Kind {
+    var availableInEditor: Bool {
+        switch self {
+        case .none, .native, .switchPage, .sleepDeck: true
+        default: false
+        }
+    }
+}
+
+extension DeckSession {
+    func permitsEditorPress(received: DeckSession, key: KeyConfiguration?) -> Bool {
+        self == .unlocked && received == .unlocked &&
+            (key?.trigger.kind.availableInEditor ?? true) && permits(.physical, key: key)
+    }
 }
