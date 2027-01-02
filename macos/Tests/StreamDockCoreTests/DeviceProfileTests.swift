@@ -17,6 +17,7 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
     }
     var connections = 0
     var output = [String]()
+    var ledPercentages = [UInt8]()
     var images = [Int: Data]()
     var removal: StreamDockHIDDevice.RemovalHandler?
 
@@ -37,11 +38,41 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
         images[position] = jpeg
     }
     func setLighting(_ color: DeckRGB) { output.append("color") }
-    func setLEDBrightness(_ percent: UInt8) { output.append("brightness") }
+    func setLEDBrightness(_ percent: UInt8) {
+        output.append("brightness")
+        ledPercentages.append(percent)
+    }
     func resetLighting() { output.append("reset") }
 }
 
 final class DeviceProfileTests: XCTestCase {
+    @MainActor
+    func testM18SendsSavedLEDBrightnessOnConnectionBeforeAnyEdit() throws {
+        let saved = try YAMLDecoder().decode(DeckConfiguration.self, from: """
+        settings: {brightness: 65, led_brightness: 5, lighting: '#102030'}
+        pages: [{name: Home}]
+        """)
+        for ordinaryEditor in [false, true] {
+            let driver = RecordingDriver(.m18)
+            let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in true })
+            defer { runtime.stop() }
+            if ordinaryEditor {
+                runtime.startEditor(configuration: saved, policy: .localBuiltIns)
+            } else {
+                runtime.start(configuration: saved, localTrial: true)
+            }
+            XCTAssertTrue(driver.isConnected)
+            XCTAssertEqual(Array(driver.output.suffix(2)), ["color", "brightness"])
+            XCTAssertEqual(driver.ledPercentages, [5])
+
+            var edited = saved
+            edited.settings.ledBrightness = 9
+            runtime.update(configuration: edited)
+            XCTAssertEqual(Array(driver.output.suffix(2)), ["color", "brightness"])
+            XCTAssertEqual(driver.ledPercentages, [5, 9])
+        }
+    }
+
     @MainActor
     func testEditorRejectsPressDuringPageRender() async throws {
         try await verifyShortcutBoundary(duringRender: true)
