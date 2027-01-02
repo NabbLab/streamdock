@@ -17,42 +17,79 @@ Arbitrary user-authored Python and shell execution, user-selected scripts, and
 direct HID access are core product features and are not compatible with a normal
 Mac App Store sandbox.
 
-Ordinary launch opens an offline editor. Save writes the layout to
-`~/Library/Application Support/NabbLab StreamDock/editor.yaml`. It never imports legacy layouts. Release builds use a separate bundle identifier (`com.nabblab.StreamDock`) and reject developer mode overrides. Use a separate bundle location from any upstream install.
+By default, ordinary launch opens an offline editor. Save writes the layout to
+`~/Library/Application Support/NabbLab StreamDock/editor.yaml`. It does not discover or import legacy layouts on launch. Release builds use a separate bundle identifier (`com.nabblab.StreamDock`) and reject developer mode overrides. Use a separate bundle location from any upstream install.
+
+### Import a layout
+
+With the editor disconnected and no unsaved changes, choose **Import Layout…** in the window toolbar. Select a `.yaml` or `.yml` file saved by the native editor or the older M18 trial, then review the device, pages and buttons before confirming. The import saves pages, button faces, built-in actions and lighting to the editor’s normal settings file; it leaves the selected file untouched. If an editor layout already exists, the app backs up the old YAML to a new `Layout Backup …` folder alongside `editor.yaml` before replacing it. The backup covers layout data, not local Shortcut bindings.
+
+The editor remains offline. External images, direct app launches, scripts and commands are not carried over. Shortcut buttons retain their faces but must be reassigned using the local picker and saved again. Import does not enable locked controls, Shortcuts, remote control or launch at login.
+
+### Connect the deck
+
 Select a supported model, save any changes and choose **Connect**. The device uses
-the last saved layout. **Connect** requires affirmative unlock at connection and
-on each physical press. The undocumented lock field can be absent. Missing
-information never establishes unlock.
+the last saved layout. **Connect** requires confirmed local console and login
+to attach. Strict physical presses require affirmative unlock at receipt and
+dispatch. If macOS does not report the undocumented lock field, the deck can
+display the saved layout but strict presses remain paused. Missing information
+never establishes unlock.
 
-**Connect with locked controls…** asks for consent for one connection and
-shows a warning while enabled. Anyone at the deck can navigate pages, sleep or
-wake the deck and adjust volume or mute, including while locked or when lock
-information is unavailable. All connection policies require affirmative Boolean console
-and login fields. The runtime polls access and checks at receipt and dispatch.
-Disconnect, removal, model changes, Mac sleep, quit or loss of required session
-evidence end access. Reconnect explicitly and confirm again for locked use.
-Consent is never saved.
+**Settings → Deck → Physical Deck Access** has two separate permissions,
+both off by default. **Allow built-in controls while locked** lets anyone at
+the deck navigate pages, sleep or wake the deck, and adjust volume or mute
+when the Mac is locked or unlock cannot be confirmed. **Allow Shortcuts while
+locked** separately lets anyone at the deck run locally assigned Shortcuts
+under those conditions. Shortcuts are mutable and may run scripts, launch apps,
+or access the network. Review them before confirming. Both permissions are
+remembered for the app location and macOS account, outside the layout. Neither
+can be enabled by import, an older trial layout, or enabling Startup.
 
-Neither option runs Shortcuts. To assign one, choose **Run Shortcut** in
-the inspector, click **Refresh Shortcuts** in a confirmed local console login,
-select a unique entry and save. Refresh manually after each launch. Missing
-or ambiguous entries are unavailable. Save keeps an opaque token in YAML
-and the selected UUID in local UserDefaults, scoped to the layout and key.
-Copied YAML alone cannot bind a Shortcut. On another Mac select it locally.
+Use the same **Connect / Disconnect** button regardless of permissions. Turn
+off either permission in Settings to revoke it without disconnecting. Queued
+presses from before the change are dropped; work already started cannot be
+undone. Attachment and physical actions require evidence of a local console
+login for the same account. Reconnect after removal, Mac sleep or loss of the
+local session. With Shortcuts allowed but built-ins paused, a sleeping deck still
+needs an authorized wake press before Shortcut buttons can run.
 
-**Connect with locked controls and Shortcuts…** adds physical Shortcut
-execution to locked controls for this connection only. Anyone at the dock
-can run assigned Shortcuts even while locked or when lock status is unknown.
-Shortcuts can run scripts, launch apps, access the network and change after
-selection. Review them before consenting. Disconnect prevents new launches
-but cannot undo work already started.
+To assign a Shortcut, choose **Run Shortcut** in the inspector, click
+**Refresh Shortcuts** in a confirmed local console login, select a unique entry
+and save. An authorized connection can also load the list for saved local
+assignments; presses are never replayed after loading. Save keeps an opaque
+token in YAML and the selected UUID in local preferences, scoped to the layout
+and key. Copied YAML cannot bind a Shortcut; select it locally on another Mac.
 
 Refresh only lists entries. The physical handler checks the saved selection
 against the current catalog and rechecks connection and console access
 immediately before launching `/usr/bin/shortcuts run <UUID>`. Busy presses
-are dropped. There is no inspector run, direct command execution, login
-registration, secrets, shell setup, control socket or phone server.
+are dropped. There is no inspector run, direct command execution,
+secrets, shell setup, control socket or phone server.
 This is experimental and has not been validated on hardware for this workflow.
+
+### Deck settings
+
+**Lighting Settings…** in the editor opens **Settings → Deck**. LCD and
+perimeter lighting save automatically to the applied layout and preview on a
+connected, awake deck. Rapid changes are coalesced. A sleeping deck picks up
+the latest saved lighting on wake. Lighting updates do not save or discard
+button drafts. **Save** and **Discard Changes** in the editor still control
+button assignments and layout settings such as Screen Off.
+
+The LCD value is a configured target (80% if unset), not hardware readback.
+If the file changed externally or an atomic write fails, StreamDock reports
+the error and keeps the previous setting and file. If the deck rejects an
+optional lighting report, the saved setting remains and StreamDock shows a
+warning. A genuine disconnect or a failure of a required transport write
+still ends the editor connection.
+
+### Launch at login
+
+On macOS 15+, after saving a supported layout in a standard copy installed in Applications (system-wide or personal), open **Settings → Startup → Launch at Login**. This is off by default. If macOS asks for approval, use **Open Login Items**. With both app consent and macOS approval, launch in the confirmed local console starts in the menu bar and requests a connection using the saved layout. The separate Deck permissions determine what physical presses can do; Startup itself grants no locked actions. The app does not run a Shortcut just by launching or connecting, and never enables direct commands or LAN control in this mode.
+
+Opening the app from Finder can also start in the menu bar while opted in. Use **Open Editor** in the menu bar to show the window. Turn off Launch at Login in StreamDock before moving or uninstalling the app; this revokes its consent before asking macOS to remove the login item. If a separate trial still owns the deck or has its own login item, keep only one controller active. Actual sign-in and USB behavior require a separate live validation.
+
+### Legacy live configuration
 
 Only explicitly enabled legacy live mode in a confirmed unlocked session
 uses the following import path; it is not a supported first-run workflow.

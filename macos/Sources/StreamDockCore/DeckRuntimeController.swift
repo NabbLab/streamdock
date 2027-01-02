@@ -217,6 +217,7 @@ public final class DeckRuntimeController {
     private var activePageIndex = 0
     private var heartbeat: DeviceHeartbeat?
     private var reconnectTask: Task<Void, Never>?
+    private(set) var startupLEDBrightnessTask: Task<Void, Never>?
     private var powerObservers: [NSObjectProtocol] = []
     private var asleep = false
     private var restoreSleepAfterReconnect = false
@@ -231,6 +232,7 @@ public final class DeckRuntimeController {
 
     // Sampled on the HID callback thread. Nil until a complete editor display is ready.
     private let displayGeneration = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+    private let permissionGeneration = OSAllocatedUnfairLock<UUID?>(initialState: nil)
     private var session: UUID?
     private var profile: DeviceProfile { device.profile }
 
@@ -274,11 +276,25 @@ public final class DeckRuntimeController {
     private var editor: Bool { editorPolicy != nil }
     public var onEditorAccessLost: (() -> Void)?
     private var sessionCheck: Task<Void, Never>?
+    private var strictPressesEnabled: Bool?
+    private var editorLCDBrightnessWriteFailed = false
+    private var editorPerimeterWriteFailed = false
 
     private func checkAccess() -> Bool {
-        guard let editorPolicy, !editorSession(editorPolicy) else { return true }
-        endEditorConnection(status: editorPolicy == .strict ? "Offline · unlock not confirmed" : "Offline · local login not confirmed")
+        // Console/login qualifies attachment, but never authorizes a strict press.
+        guard editor, !editorSession(.localBuiltIns) else { return true }
+        endEditorConnection(status: "Offline · local login not confirmed")
         return false
+    }
+
+    private func publishConnectedStatus() {
+        let allowed = editorPolicy.map { $0.lockedBuiltIns || editorSession(.strict) }
+        strictPressesEnabled = allowed
+        let label = asleep ? (allowed == false ? "Deck asleep" : "Deck asleep · press any key to wake") : "Connected"
+        let gate = allowed == false ? (editorPolicy?.lockedShortcuts == true ? " · built-ins paused: unlock not confirmed" : " · presses paused: unlock not confirmed") : ""
+        let brightness = editorLCDBrightnessWriteFailed ? " · LCD brightness write failed" : ""
+        let perimeter = editorPerimeterWriteFailed ? " · perimeter lighting write failed" : ""
+        onStatusChange?(label + gate + brightness + perimeter)
     }
 
     private func endEditorConnection(status: String) {
@@ -300,6 +316,19 @@ public final class DeckRuntimeController {
 
     public func startEditor(configuration: DeckConfiguration, policy: EditorPolicy = .strict) {
         begin(configuration: configuration, hardwareDiagnostic: false, localTrial: false, editorPolicy: policy)
+    }
+
+    /// Invalidate pending receipts before invoking the preference writer. Never
+    /// reconnect or reset held-button tracking to apply a permission change.
+    public func replaceEditorPolicy(_ update: () -> EditorPolicy) {
+        guard let previous = editorPolicy, session != nil else { _ = update(); return }
+        permissionGeneration.withLock { $0 = nil }
+        let next = update()
+        if previous.lockedShortcuts && !next.lockedShortcuts { editorCatalog.invalidateEditorEntries() }
+        guard checkAccess() else { return }
+        editorPolicy = next
+        permissionGeneration.withLock { $0 = UUID() }
+        publishConnectedStatus()
     }
 
     private func begin(configuration: DeckConfiguration, hardwareDiagnostic: Bool,
@@ -324,17 +353,22 @@ public final class DeckRuntimeController {
         let token = UUID()
         session = token
         if editor {
+            permissionGeneration.withLock { $0 = UUID() }
             sessionCheck = Task { [weak self] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                    guard self?.session == token, self?.checkAccess() == true else { return }
+                    guard let self, self.session == token, self.checkAccess() else { return }
+                    if self.editorPolicy?.lockedBuiltIns == false, self.strictPressesEnabled != self.editorSession(.strict) {
+                        self.publishConnectedStatus()
+                    }
                 }
             }
         }
         // Invalidate queued presses immediately, even before MainActor processes removal.
         let revoked = OSAllocatedUnfairLock(initialState: false)
         let revision = editorCatalog.revision
-        device.setButtonHandler { [weak self, editorSession, displayGeneration] position, isDown in
+        device.setButtonHandler { [weak self, editorSession, displayGeneration, permissionGeneration] position, isDown in
+            let permission = permissionGeneration.withLock { $0 }
             let display = displayGeneration.withLock { $0 }
             let receipt = revision.withLock { $0 }
             if hardwareDiagnostic, position == 0 {
@@ -342,9 +376,10 @@ public final class DeckRuntimeController {
             }
             let received: DeckSession = hardwareDiagnostic || !isDown || editor
                 ? .unknown : .current(localTrial: localTrial)
-            if let editorPolicy, !editorSession(editorPolicy) {
+            if editor, !editorSession(.localBuiltIns) {
                 revoked.withLock { $0 = true }
             }
+            let strictAllowedAtReceipt = editor && isDown && editorSession(.strict)
             Task { @MainActor in
                 guard let self, self.session == token else { return }
                 if editor, revoked.withLock({ $0 }) {
@@ -358,11 +393,19 @@ public final class DeckRuntimeController {
                 // Track releases and held buttons even when the display changed.
                 guard self.pressFilter.accepts(position: position, isDown: isDown) else { return }
                 if editor {
-                    guard let display, displayGeneration.withLock({ $0 == display }) else { return }
+                    guard let display, displayGeneration.withLock({ $0 == display }),
+                          isDown, let permission, permissionGeneration.withLock({ $0 == permission }),
+                          self.checkAccess(), !revoked.withLock({ $0 }), let policy = self.editorPolicy else { return }
+                    let key = self.asleep ? nil : self.activePage?.keys.first { $0.position == position }
+                    guard policy.permitsPhysicalKey(key) else { return }
+                    if key?.trigger.kind != .shortcut && !policy.lockedBuiltIns {
+                        guard strictAllowedAtReceipt, editorSession(.strict) else { return }
+                    }
                 }
                 self.handle(position: position, isDown: isDown, received: received) { id in
-                    guard editorPolicy == .localShortcuts, let display else { return }
-                    self.runEditorShortcut(id, token: token, receipt: receipt, display: display, revoked: revoked)
+                    guard self.editorPolicy?.lockedShortcuts == true, let display, let permission else { return }
+                    self.runEditorShortcut(id, token: token, receipt: receipt, display: display,
+                                           permission: permission, revoked: revoked)
                 }
             }
         }
@@ -394,8 +437,13 @@ public final class DeckRuntimeController {
     }
 
     private func endSession() {
+        cancelStartupLEDBrightness()
         displayGeneration.withLock { $0 = nil }
+        permissionGeneration.withLock { $0 = nil }
         editorPolicy = nil
+        strictPressesEnabled = nil
+        editorLCDBrightnessWriteFailed = false
+        editorPerimeterWriteFailed = false
         guard session != nil else { return }
         session = nil
         sessionCheck?.cancel()
@@ -416,6 +464,9 @@ public final class DeckRuntimeController {
 
     public func update(configuration: DeckConfiguration) {
         guard (!lastModeWasEditor || session != nil), checkAccess() else { return }
+        let previousSettings = self.configuration.settings
+        let perimeterChanged = !previousSettings.samePerimeterLighting(as: configuration.settings)
+        if !editor || perimeterChanged { cancelStartupLEDBrightness() }
         flashes.cancelAll()
         let changedModel = self.configuration.settings.deviceModel != configuration.settings.deviceModel
         if changedModel && editor {
@@ -441,15 +492,47 @@ public final class DeckRuntimeController {
         }
         guard session != nil, device.isConnected, !asleep else { return }
         do {
-            try device.setBrightness(configuration.settings.brightness)
+            if !editor || previousSettings.brightness != configuration.settings.brightness { try writeLCDBrightness() }
             try renderActivePage()
-            applyLighting(.saved)
+            if !editor || perimeterChanged { applyLighting(.saved) }
+            if editorPerimeterWriteFailed { publishConnectedStatus() }
         } catch {
             handleOperationalError(error)
         }
     }
 
+    /// Update only the applied editor lighting: no face redraw or input rebinding.
+    public func updateEditorLighting(_ settings: DeckSettings) {
+        guard editor, session != nil, configuration.settings.deviceModel == settings.deviceModel, checkAccess() else { return }
+        let before = configuration.settings
+        configuration.settings.copyLighting(from: settings)
+        guard !asleep else { return }
+        guard device.isConnected else { deviceWasRemoved(); return }
+        do {
+            if before.brightness != settings.brightness || editorLCDBrightnessWriteFailed {
+                try writeLCDBrightness()
+            }
+            if !before.samePerimeterLighting(as: settings) || editorPerimeterWriteFailed {
+                cancelStartupLEDBrightness()
+                applyLighting(.saved)
+            }
+            publishConnectedStatus()
+        } catch { handleOperationalError(error) }
+    }
+
+    private func writeLCDBrightness() throws {
+        do {
+            try device.setBrightness(configuration.settings.brightness)
+            editorLCDBrightnessWriteFailed = false
+        } catch HIDDeviceError.writeFailed(let code) where editor {
+            // Removal, heartbeat and required writes still drive transport recovery.
+            editorLCDBrightnessWriteFailed = true
+            logger.error("Editor LCD brightness write failed (IOKit \(code))")
+        }
+    }
+
     private func applyLighting(_ event: LightingEvent) {
+        if editor { editorPerimeterWriteFailed = false }
         guard let output = event.output(for: configuration.settings.lighting, asleep: asleep,
                                        diagnostic: hardwareDiagnostic) else { return }
         do {
@@ -464,9 +547,40 @@ public final class DeckRuntimeController {
             if profile.supportsLEDBrightness, let percent = event.brightness(for: configuration.settings, asleep: asleep,
                                                diagnostic: hardwareDiagnostic) {
                 try device.setLEDBrightness(percent)
+                if event == .connected, profile.id == DeviceProfile.m18.id {
+                    reapplyStartupLEDBrightness(percent)
+                }
             }
         }
-        catch { logger.error("Optional deck lighting write failed: \(error.localizedDescription)") }
+        catch {
+            if editor { editorPerimeterWriteFailed = true }
+            logger.error("Optional deck lighting write failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func cancelStartupLEDBrightness() {
+        startupLEDBrightnessTask?.cancel()
+        startupLEDBrightnessTask = nil
+    }
+
+    private func reapplyStartupLEDBrightness(_ percent: UInt8) {
+        guard let token = session else { return }
+        cancelStartupLEDBrightness()
+        // The M18 can apply the startup color without applying the immediately
+        // following brightness. Give it one brightness-only write after settling.
+        startupLEDBrightnessTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self, !Task.isCancelled, session == token else { return }
+            startupLEDBrightnessTask = nil
+            guard !asleep, device.isConnected, checkAccess(),
+                  !localTrial || DeckSession.current(localTrial: true) == .trialConsole else { return }
+            do {
+                try device.setLEDBrightness(percent)
+                logger.info("M18 startup LED brightness reapplied")
+            } catch {
+                logger.error("Optional deck lighting write failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     public func renderActivePage() throws {
@@ -481,7 +595,7 @@ public final class DeckRuntimeController {
             try renderKey(key)
         }
         if editor { displayGeneration.withLock { $0 = UUID() } }
-        onStatusChange?("Connected")
+        publishConnectedStatus()
     }
 
     private func renderKey(_ key: KeyConfiguration) throws {
@@ -536,6 +650,7 @@ public final class DeckRuntimeController {
     /// Puts the deck's displays to sleep; the next hardware press wakes it.
     public func sleepDeck() {
         guard session != nil, device.isConnected, !asleep else { return }
+        cancelStartupLEDBrightness()
         do {
             if editor { displayGeneration.withLock { $0 = nil } }
             try device.sleepDisplay()
@@ -544,7 +659,7 @@ public final class DeckRuntimeController {
             // A sleeping deck accepts wake-only presses, including after an asleep save.
             if editor { displayGeneration.withLock { $0 = UUID() } }
             applyLighting(.sleep)
-            onStatusChange?("Deck asleep · press any key to wake")
+            publishConnectedStatus()
         } catch { handleOperationalError(error) }
     }
 
@@ -569,7 +684,10 @@ public final class DeckRuntimeController {
         do {
             flashes.cancelAll()
             try device.connect()
-            try device.initialize(brightness: configuration.settings.brightness)
+            guard checkAccess() else { return }
+            try device.initialize(brightness: editor ? nil : configuration.settings.brightness)
+            guard checkAccess() else { return }
+            if editor { try writeLCDBrightness() }
             pressFilter.reset()
             asleep = false
             lastActivity = Date()
@@ -580,6 +698,7 @@ public final class DeckRuntimeController {
                 onStatusChange?("Deck asleep · press any key to wake")
             }
             applyLighting(.connected)
+            if editorPerimeterWriteFailed { publishConnectedStatus() }
             restoreSleepAfterReconnect = false
             heartbeat?.connected()
             logger.info("Runtime connection initialized")
@@ -603,7 +722,7 @@ public final class DeckRuntimeController {
         }
     }
 
-    private func runEditorShortcut(_ selection: UUID?, token: UUID, receipt: Int, display: UUID,
+    private func runEditorShortcut(_ selection: UUID?, token: UUID, receipt: Int, display: UUID, permission: UUID,
                                    revoked: OSAllocatedUnfairLock<Bool>) {
         let revision = editorCatalog.revision
         guard revision.withLock({ $0 == receipt }),
@@ -613,15 +732,17 @@ public final class DeckRuntimeController {
         }
         let reserved = revision.withLock { $0 }
         launch(.run(id), {
-            self.session == token && self.editorPolicy == .localShortcuts &&
+            self.session == token && self.editorPolicy?.lockedShortcuts == true &&
                 self.device.isConnected && self.checkAccess() &&
-                self.session == token && self.editorPolicy == .localShortcuts &&
+                self.session == token && self.editorPolicy?.lockedShortcuts == true &&
+                self.permissionGeneration.withLock { $0 == permission } &&
                 self.displayGeneration.withLock { $0 == display } &&
                 revision.withLock { $0 == reserved } && !revoked.withLock { $0 }
         }) { [weak self, editorCatalog] result in
             editorCatalog.releaseSelection()
-            guard self?.session == token else { return }
-            self?.onStatusChange?(result == nil ? "Shortcut denied or failed" : "Connected")
+            guard self?.session == token, self?.permissionGeneration.withLock({ $0 == permission }) == true else { return }
+            if result == nil { self?.onStatusChange?("Shortcut denied or failed") }
+            else { self?.publishConnectedStatus() }
         }
     }
 
@@ -641,10 +762,11 @@ public final class DeckRuntimeController {
             do {
                 if editor { displayGeneration.withLock { $0 = nil } }
                 try device.wake()
-                try device.setBrightness(configuration.settings.brightness)
+                try writeLCDBrightness()
                 asleep = false
                 try renderActivePage()
                 applyLighting(.wake)
+                if editorPerimeterWriteFailed { publishConnectedStatus() }
             } catch { handleOperationalError(error) }
             return
         }
@@ -705,7 +827,7 @@ public final class DeckRuntimeController {
                 return
             }
             if result?.changed == true {
-                onStatusChange?("Connected")
+                publishConnectedStatus()
             } else {
                 onStatusChange?("Mute unsupported or failed")
             }
@@ -765,6 +887,7 @@ public final class DeckRuntimeController {
     }
 
     private func beginRecovery(status: String, reconnectAfter delay: TimeInterval) {
+        cancelStartupLEDBrightness()
         if editor {
             endEditorConnection(status: "Connection lost · choose Connect to retry")
             return
@@ -843,6 +966,7 @@ public final class DeckRuntimeController {
     }
 
     private func systemWillSleep() {
+        cancelStartupLEDBrightness()
         if editor {
             endEditorConnection(status: "Offline after sleep · choose Connect to resume")
             return

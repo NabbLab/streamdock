@@ -246,7 +246,7 @@ private struct ActionEditor: View {
         case let .shortcut(id):
             ShortcutPicker(key: $key, selection: id, library: model.isEditor ? model.editorCatalog : (model.trialReady ? .localTrial : .shared),
                            canRefresh: model.isEditor || model.isLive || model.trialReady, isTrial: model.trialReady,
-                           isEditor: model.isEditor, shortcutsEnabled: model.connectionPolicy == .localShortcuts)
+                           isEditor: model.isEditor, shortcutsEnabled: model.connectionPolicy?.lockedShortcuts == true)
         case let .native(action):
             Picker("Deck action", selection: Binding(
                 get: { action },
@@ -618,8 +618,8 @@ private struct ShortcutPicker: View {
     private var pickerHelp: String {
         if isPreview { return "Sample choices are temporary and are never run." }
         if isEditor {
-            let state = shortcutsEnabled ? "Physical Shortcuts enabled, including while locked." : "Requires Connect with locked controls and Shortcuts…"
-            return state + " Refresh Shortcuts after opening the editor. Only locally selected, saved assignments can run."
+            let state = shortcutsEnabled ? "Physical Shortcuts enabled without unlock confirmation." : "Allow physical Shortcuts in Settings → Deck."
+            return state + " Only locally selected, saved assignments can run. Refresh if a Shortcut is missing or has changed."
         }
         let policy = isTrial ? "Physical presses can run Shortcuts while locked." : "Physical presses only while unlocked."
         return policy + " Selection changes won’t apply on this Mac until you save. Refresh after reopening to enable shortcuts. Shortcuts can run scripts and change after selection."

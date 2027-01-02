@@ -19,7 +19,7 @@ compatibility. A SwiftUI app is the primary editor and runtime; a userspace
 Development validation is on macOS (Apple Silicon). There is no supported
 install or distribution release yet.
 
-The ordinary editor starts offline and does not register at login. The separate [Debug hardware trial](docs/m18-phase-2.md#launch-at-login-and-rollback) has an opt-in **Launch at Login** setting; it is not a distribution feature.
+The ordinary editor starts offline by default. To bring an existing native StreamDock layout into the editor, choose **Import Layout…** while disconnected and review the selected YAML file before confirming. On macOS 15+, an installed copy can opt into [Launch at Login](macos/README.md#launch-at-login) for built-in physical controls only. Importing a layout never enables it.
 
 ## Highlights
 
@@ -34,7 +34,7 @@ The ordinary editor starts offline and does not register at login. The separate 
   previous / first / next out of the box. Select **Left**, **Center** or **Right**
   below the native grid to override a button per page. **No Action** disables
   paging for that button. **Restore Default** removes the override.
-- **M18 device lighting** — choose **Device Default** to restore the built-in effect,
+- **M18 device lighting** — open **Lighting Settings…** from the editor to go to **Settings → Deck**. Choose **Device Default** to restore the built-in effect,
   **Off**, or **Solid** with the RGB picker. Save applies the setting across pages.
   Returning to Solid restores its last color, even after saving another mode.
   For Solid or Device Default, **LED brightness** sets 0–100% separately from
@@ -64,15 +64,14 @@ open macos/StreamDock.xcodeproj
 
 In Xcode, build the **StreamDock** scheme for **My Mac**. An ordinary launch
 opens an offline editor. To use the selected deck, save the layout and choose
-**Connect** in a confirmed unlocked session. Missing lock information blocks
-that default. **Connect with locked controls…** separately allows anyone at the
-deck to navigate, sleep or wake the deck and adjust volume or mute even while
-locked. It requires a confirmed local console login and expires on disconnect.
-**Connect with locked controls and Shortcuts…** additionally lets anyone at
-the dock run locally assigned Apple Shortcuts while locked. Shortcuts can
-run scripts, launch apps, access the network and change after selection.
-See the [native guide](macos/README.md) for manual refresh and consent.
-Ordinary mode has no legacy import or direct command execution.
+**Connect** from a confirmed local console login. When unlock cannot be
+confirmed, built-in presses pause unless enabled in **Settings → Deck**.
+A separate permission lets anyone at the deck run locally assigned Apple
+Shortcuts even while locked. Shortcuts can run scripts, launch apps, access the
+network and change after assignment. Both permissions are off by default and
+can be changed without disconnecting. The [native guide](macos/README.md)
+explains permission, startup, and automatic lighting saves.
+Ordinary mode never discovers or imports legacy configurations on launch and does not run direct commands. See [Import a layout](macos/README.md#import-a-layout) for the manual YAML migration.
 The [M18 trial](docs/m18-phase-2.md) is a separate, workspace-only workflow.
 Do not install an ad-hoc candidate over a working copy.
 

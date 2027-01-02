@@ -44,7 +44,7 @@ protocol DeckDriver: AnyObject, Sendable {
     func setRemovalHandler(_ handler: StreamDockHIDDevice.RemovalHandler?)
     func connect() throws
     func disconnect()
-    func initialize(brightness: Int) throws
+    func initialize(brightness: Int?) throws
     func keepAlive() throws
     func wake() throws
     func sleepDisplay() throws
@@ -192,12 +192,12 @@ public final class StreamDockHIDDevice: DeckDriver, @unchecked Sendable {
         if oldDevice != nil { logger.info("HID device disconnected") }
     }
 
-    public func initialize(brightness: Int) throws {
+    public func initialize(brightness: Int?) throws {
         try withOpenDevice { device in
             try send(StreamDockProtocol.mode(), to: device)
             Thread.sleep(forTimeInterval: 0.05)
             try send(StreamDockProtocol.wake(), to: device)
-            try send(StreamDockProtocol.brightness(brightness), to: device)
+            if let brightness { try send(StreamDockProtocol.brightness(brightness), to: device) }
         }
     }
 

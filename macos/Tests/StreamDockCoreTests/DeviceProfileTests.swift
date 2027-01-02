@@ -10,6 +10,8 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
     let profile: DeviceProfile
     var onConnectionRead: (() -> Void)?
     var onImage: (() throws -> Void)?
+    var lcdPercentages = [Int]()
+    var rejectedLCDPercent: Int?
     private var connected = false
     var isConnected: Bool {
         get { onConnectionRead?(); return connected }
@@ -17,6 +19,8 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
     }
     var connections = 0
     var output = [String]()
+    var ledPercentages = [UInt8]()
+    var onLEDBrightness: (() -> Void)?
     var images = [Int: Data]()
     var removal: StreamDockHIDDevice.RemovalHandler?
 
@@ -26,22 +30,217 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
     func setRemovalHandler(_ handler: StreamDockHIDDevice.RemovalHandler?) { removal = handler }
     func connect() { connections += 1; isConnected = true }
     func disconnect() { isConnected = false }
-    func initialize(brightness: Int) { output.append("initialize") }
+    func initialize(brightness: Int?) { output.append("initialize") }
     func keepAlive() {}
     func wake() { output.append("wake") }
     func sleepDisplay() { output.append("sleep") }
-    func setBrightness(_ value: Int) { output.append("display") }
+    func setBrightness(_ value: Int) throws {
+        lcdPercentages.append(value)
+        if value == rejectedLCDPercent { throw HIDDeviceError.writeFailed(kIOReturnError) }
+        output.append("display")
+    }
     func clearAll() { output.append("clear") }
     func setImage(position: Int, jpeg: Data) throws {
         try onImage?()
         images[position] = jpeg
     }
     func setLighting(_ color: DeckRGB) { output.append("color") }
-    func setLEDBrightness(_ percent: UInt8) { output.append("brightness") }
+    func setLEDBrightness(_ percent: UInt8) {
+        output.append("brightness")
+        ledPercentages.append(percent)
+        onLEDBrightness?()
+    }
     func resetLighting() { output.append("reset") }
 }
 
 final class DeviceProfileTests: XCTestCase {
+    @MainActor
+    func testChangingEditorPermissionsFencesQueuedPressesWithoutReconnecting() async throws {
+        let driver = RecordingDriver(.m18)
+        let id = UUID()
+        var runs = 0
+        var revokeAtLaunch: (() -> Void)?
+        let runtime = DeckRuntimeController(driver: driver, launch: { command, allowed, finish in
+            if command == .list { return finish(allowed() ? Data("Test (\(id))".utf8) : nil) }
+            revokeAtLaunch?()
+            if allowed() { runs += 1; finish(Data()) } else { finish(nil) }
+        }, editorSession: { $0 != .strict })
+        defer { runtime.stop() }
+        var layout = DeckConfiguration(pages: [.init(name: "Home", keys: [.init(position: 0, trigger: .shortcut(id))]),
+                                               .init(name: "Other")])
+        layout.pages[0].keys[0].shortcutToken = UUID()
+        runtime.startEditor(configuration: layout, policy: .localShortcutsOnly)
+        runtime.editorCatalog.refresh()
+        let press = try XCTUnwrap(driver.button)
+        func tap(_ position: Int) { press(position, true); press(position, false) }
+        tap(17)
+        tap(0)
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Home", "Shortcut permission must not grant locked navigation")
+        XCTAssertEqual(runs, 1)
+        tap(0)
+        runtime.replaceEditorPolicy {
+            tap(0) // a concurrent HID receipt while preferences are being written
+            return .localBuiltIns
+        }
+        await Task.yield()
+        XCTAssertEqual(runs, 1)
+        XCTAssertNil(runtime.editorCatalog.entries)
+        tap(17)
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Other")
+        runtime.switchPage("Home")
+        runtime.replaceEditorPolicy { .localShortcuts }
+        runtime.editorCatalog.refresh()
+        revokeAtLaunch = { runtime.replaceEditorPolicy { .strict } }
+        tap(0)
+        await Task.yield()
+        revokeAtLaunch = nil
+        XCTAssertEqual(runs, 1, "Revoke after reservation still denies the final launch")
+        XCTAssertEqual(driver.connections, 1)
+        XCTAssertTrue(driver.isConnected)
+    }
+
+    @MainActor
+    func testLiveLightingDoesNotRedrawAndDefersWhileAsleep() async throws {
+        let driver = RecordingDriver(.m18)
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in true })
+        defer { runtime.stop() }
+        var layout = DeckConfiguration()
+        layout.settings.lighting = .solid(.black)
+        layout.settings.ledBrightness = 10
+        runtime.startEditor(configuration: layout)
+        driver.output.removeAll()
+        var settings = layout.settings
+        settings.brightness = 99
+        runtime.updateEditorLighting(settings)
+        XCTAssertEqual(driver.output, ["display"])
+        settings.ledBrightness = 30
+        driver.output.removeAll()
+        runtime.updateEditorLighting(settings)
+        XCTAssertEqual(driver.output, ["color", "brightness"])
+        runtime.sleepDeck()
+        driver.output.removeAll()
+        settings.brightness = 100
+        settings.ledBrightness = 40
+        driver.rejectedLCDPercent = 100
+        runtime.updateEditorLighting(settings)
+        XCTAssertTrue(driver.output.isEmpty)
+        let press = try XCTUnwrap(driver.button)
+        press(0, true)
+        await Task.yield()
+        XCTAssertTrue(driver.isConnected)
+        XCTAssertEqual(driver.lcdPercentages.last, 100)
+        XCTAssertEqual(driver.ledPercentages.last, 40)
+        runtime.stop()
+        layout.settings = settings
+        runtime.startEditor(configuration: layout)
+        XCTAssertTrue(driver.isConnected, "A rejected initial LCD percentage must not abort initialization")
+    }
+
+    @MainActor
+    func testEditorSaveKeepsConnectionWhenOnlyLCDBrightnessWriteFails() {
+        let driver = RecordingDriver(.m18)
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in true })
+        defer { runtime.stop() }
+        var status = ""
+        runtime.onStatusChange = { status = $0 }
+        var configuration = DeckConfiguration()
+        runtime.startEditor(configuration: configuration)
+        configuration.settings.brightness = 99
+        runtime.update(configuration: configuration)
+        XCTAssertTrue(driver.isConnected)
+        driver.rejectedLCDPercent = 100
+        configuration.settings.brightness = 100
+        runtime.update(configuration: configuration)
+        XCTAssertTrue(driver.isConnected)
+        XCTAssertTrue(status.contains("LCD brightness write failed"))
+        XCTAssertEqual(driver.output.last, "clear", "Required redraw still runs after a rejected LCD write")
+        configuration.settings.brightness = 99
+        runtime.update(configuration: configuration)
+        XCTAssertTrue(driver.isConnected)
+        XCTAssertEqual(status, "Connected")
+        XCTAssertEqual(Array(driver.lcdPercentages.suffix(3)), [99, 100, 99])
+    }
+
+    func testLCDBrightnessReportEncodes99And100AsBinaryPercent() {
+        for (percent, byte): (Int, UInt8) in [(99, 0x63), (100, 0x64)] {
+            let report = StreamDockProtocol.brightness(percent).dropFirst()
+            XCTAssertEqual(Array(report.prefix(11)), [0x43, 0x52, 0x54, 0, 0, 0x4c, 0x49, 0x47, 0, 0, byte])
+            XCTAssertEqual(report.count, StreamDockProtocol.packetSize)
+        }
+    }
+    @MainActor
+    func testM18ReappliesSavedBrightnessWithoutRewritingColor() async {
+        let driver = RecordingDriver(.m18)
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in true })
+        defer { runtime.stop() }
+        var layout = DeckConfiguration()
+        layout.settings.lighting = .solid(.black)
+        layout.settings.ledBrightness = 5
+        let reapplied = expectation(description: "brightness-only settle write")
+        driver.onLEDBrightness = {
+            if driver.ledPercentages.count == 2 { reapplied.fulfill() }
+        }
+        defer { driver.onLEDBrightness = nil }
+        runtime.startEditor(configuration: layout, policy: .localBuiltIns)
+        XCTAssertEqual(driver.ledPercentages, [5])
+        await fulfillment(of: [reapplied], timeout: 1)
+        XCTAssertEqual(Array(driver.output.suffix(3)), ["color", "brightness", "brightness"])
+        XCTAssertEqual(driver.ledPercentages, [5, 5])
+    }
+
+    @MainActor
+    func testM18CancelsPendingStartupBrightnessOnSaveSleepAndDisconnect() async throws {
+        for event in ["save", "sleep", "disconnect"] {
+            let driver = RecordingDriver(.m18)
+            let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in true })
+            defer { runtime.stop() }
+            var layout = DeckConfiguration()
+            layout.settings.lighting = .solid(.black)
+            layout.settings.ledBrightness = 5
+            runtime.startEditor(configuration: layout, policy: .localBuiltIns)
+            let pending = try XCTUnwrap(runtime.startupLEDBrightnessTask)
+            switch event {
+            case "save":
+                layout.settings.ledBrightness = 9
+                runtime.update(configuration: layout)
+            case "sleep": runtime.sleepDeck()
+            default: runtime.stop()
+            }
+            XCTAssertTrue(pending.isCancelled, event)
+            await pending.value
+            XCTAssertEqual(driver.ledPercentages, event == "save" ? [5, 9] : [5], event)
+        }
+    }
+
+    @MainActor
+    func testM18SendsSavedLEDBrightnessOnConnectionBeforeAnyEdit() throws {
+        let saved = try YAMLDecoder().decode(DeckConfiguration.self, from: """
+        settings: {brightness: 65, led_brightness: 5, lighting: '#102030'}
+        pages: [{name: Home}]
+        """)
+        for ordinaryEditor in [false, true] {
+            let driver = RecordingDriver(.m18)
+            let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in true })
+            defer { runtime.stop() }
+            if ordinaryEditor {
+                runtime.startEditor(configuration: saved, policy: .localBuiltIns)
+            } else {
+                runtime.start(configuration: saved, localTrial: true)
+            }
+            XCTAssertTrue(driver.isConnected)
+            XCTAssertEqual(Array(driver.output.suffix(2)), ["color", "brightness"])
+            XCTAssertEqual(driver.ledPercentages, [5])
+
+            var edited = saved
+            edited.settings.ledBrightness = 9
+            runtime.update(configuration: edited)
+            XCTAssertEqual(Array(driver.output.suffix(2)), ["color", "brightness"])
+            XCTAssertEqual(driver.ledPercentages, [5, 9])
+        }
+    }
+
     @MainActor
     func testEditorRejectsPressDuringPageRender() async throws {
         try await verifyShortcutBoundary(duringRender: true)
@@ -207,6 +406,51 @@ final class DeviceProfileTests: XCTestCase {
     }
 
     @MainActor
+    func testStrictAttachmentSeparatesConsoleFromPhysicalPressAuthority() async throws {
+        let driver = RecordingDriver(.m18)
+        let lock = OSAllocatedUnfairLock(initialState: Bool?.none)
+        let console = OSAllocatedUnfairLock(initialState: true)
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { policy in
+            var fields: [String: Any] = [kCGSessionOnConsoleKey as String: console.withLock { $0 },
+                                         kCGSessionLoginDoneKey as String: true]
+            fields["CGSSessionScreenIsLocked"] = lock.withLock { $0 }
+            return policy.allows(fields)
+        })
+        defer { runtime.stop() }
+        var status = ""
+        runtime.onStatusChange = { status = $0 }
+        let layout = DeckConfiguration(pages: [.init(name: "Home"), .init(name: "Other")])
+        runtime.startEditor(configuration: layout)
+        XCTAssertTrue(driver.isConnected)
+        XCTAssertTrue(status.contains("presses paused: unlock not confirmed"))
+        let press = try XCTUnwrap(driver.button)
+        // Only the local Console condition is known when this press arrives.
+        press(17, true)
+        press(17, false)
+        lock.withLock { $0 = false }
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Home", "A denied receipt cannot become a press after unlock")
+        // The queued press sees stale unlock evidence by the time it dispatches.
+        press(17, true)
+        press(17, false)
+        lock.withLock { $0 = true }
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Home")
+        XCTAssertTrue(driver.isConnected)
+        lock.withLock { $0 = false }
+        press(17, true)
+        press(17, false)
+        await Task.yield()
+        XCTAssertEqual(runtime.activePageName, "Other")
+        console.withLock { $0 = false }
+        press(17, true)
+        await Task.yield()
+        XCTAssertFalse(driver.isConnected)
+        runtime.startEditor(configuration: layout)
+        XCTAssertEqual(driver.connections, 1, "No reattachment without confirmed console/login")
+    }
+
+    @MainActor
     func testEditorLocalBuiltIns() async throws {
         let driver = RecordingDriver(.m18)
         let console = OSAllocatedUnfairLock(initialState: true)
@@ -225,8 +469,6 @@ final class DeviceProfileTests: XCTestCase {
             XCTAssertFalse(EditorPolicy.localBuiltIns.permitsPhysicalKey(key))
         }
         runtime.onExecutableAction = { _ in XCTFail("Command dispatched") }
-        runtime.start(configuration: layout, editor: true)
-        XCTAssertEqual(driver.connections, 0)
         runtime.startEditor(configuration: layout, policy: .localBuiltIns)
         let press = try XCTUnwrap(driver.button)
         for position in [0, 1, 2, 17] {

@@ -1,11 +1,12 @@
 import StreamDockCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
 
-    @State private var confirmShortcuts = false
-    @State private var confirmLockedUse = false
+    @State private var choosingLayout = false
+    @State private var layoutPreview: LayoutImport.Preview?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -21,33 +22,12 @@ struct ContentView: View {
                 .background(.yellow.opacity(0.12))
                 Divider()
             }
-            if model.isEditor {
-                if model.connectionPolicy == .localShortcuts {
-                    Label("Physical controls and Shortcuts enabled even while locked", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                } else if model.connectionPolicy == .localBuiltIns {
-                    Label("Physical controls enabled even while locked", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                } else if !model.connectionRequested {
-                    Button("Connect with locked controls and Shortcuts…") { confirmShortcuts = true }
-                        .disabled(model.editorLoadFailed || model.isDirty || model.profile == nil)
-                        .alert("Allow Shortcuts while locked?", isPresented: $confirmShortcuts) {
-                            Button("Allow for This Connection", role: .destructive) {
-                                model.toggleConnection(policy: .localShortcuts)
-                            }
-                            Button("Cancel", role: .cancel) {}
-                        } message: {
-                            Text("Anyone at the dock can use built-in controls and run assigned Shortcuts, even while locked or when lock status is unknown. Shortcuts can run scripts, launch apps, access the network and change after selection. Disconnect to revoke access.")
-                        }
-                    Button("Connect with locked controls…") { confirmLockedUse = true }
-                        .disabled(model.editorLoadFailed || model.isDirty || model.profile == nil)
-                        .alert("Allow physical controls while locked?", isPresented: $confirmLockedUse) {
-                            Button("Allow for This Connection") { model.toggleConnection(policy: .localBuiltIns) }
-                            Button("Cancel", role: .cancel) {}
-                        } message: {
-                            Text("Anyone at the deck can change pages, sleep or wake the deck, and change volume or mute even when this Mac is locked or lock status is unavailable. Disconnect to revoke access.")
-                        }
-                }
+            if model.connectionPolicy?.lockedShortcuts == true || model.connectionPolicy?.lockedBuiltIns == true {
+                let allowed = model.connectionPolicy?.lockedShortcuts == true
+                    ? (model.connectionPolicy?.lockedBuiltIns == true ? "Built-in controls and Shortcuts" : "Shortcuts")
+                    : "Built-in controls"
+                Label("\(allowed) allowed without unlock confirmation", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
             }
             HStack(spacing: 12) {
                 DeviceStatusPill(status: model.deviceStatus)
@@ -56,7 +36,7 @@ struct ContentView: View {
                         model.toggleConnection()
                     }
                     .disabled(!model.connectionRequested && (model.editorLoadFailed || model.isDirty || model.profile == nil))
-                    .help("Save changes before connecting. Only navigation, sleep and audio controls are available.")
+                    .help("Save changes before connecting. Choose physical action permissions in Settings → Deck.")
                 }
                 Spacer()
                 Toggle("Button press indicator", isOn: $model.configuration.settings.pressFlash)
@@ -87,11 +67,35 @@ struct ContentView: View {
             }
         }
         .toolbar {
+            if model.isEditor {
+                Button("Import Layout…", systemImage: "square.and.arrow.down") { choosingLayout = true }
+                    .disabled(!model.canImportLayout)
+                    .help("Disconnect and save or discard edits before importing a layout.")
+            }
             if !model.isLocalTrial && !model.isEditor {
                 Button("Secrets", systemImage: "key.horizontal") {
                     model.isShowingSecrets = true
                 }
                 .help("Manage encrypted environment secrets")
+            }
+        }
+        .fileImporter(isPresented: $choosingLayout, allowedContentTypes: [.yaml]) { result in
+            do {
+                layoutPreview = try model.previewLayout(result.get())
+            } catch CocoaError.userCancelled {
+                return
+            } catch let error as LayoutImport.ImportError {
+                model.executionError = error.localizedDescription
+            } catch {
+                model.executionError = "StreamDock couldn’t open the selected layout."
+            }
+        }
+        .sheet(item: $layoutPreview) { preview in
+            LayoutImportSheet(preview: preview) {
+                layoutPreview = nil
+            } confirm: {
+                layoutPreview = nil
+                model.importLayout(preview)
             }
         }
         .sheet(isPresented: $model.isShowingSecrets) {
@@ -127,6 +131,56 @@ struct ContentView: View {
         } message: {
             Text(model.executionError ?? "Unknown error")
         }
+    }
+}
+
+private struct LayoutImportSheet: View {
+    let preview: LayoutImport.Preview
+    let cancel: () -> Void
+    let confirm: () -> Void
+
+    var body: some View {
+        let pages = preview.configuration.pages
+        let buttons = pages.reduce(0) { $0 + $1.keys.count }
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Review Layout Import").font(.title2).bold().accessibilityAddTraits(.isHeader)
+            Text(preview.fileName).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            LabeledContent("Device", value: preview.configuration.settings.profile?.name ?? "Unsupported model")
+            LabeledContent("Pages", value: "\(pages.count)")
+            LabeledContent("Configured buttons", value: "\(buttons)")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(pages) { page in Text(page.name).lineLimit(1) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: pages.count > 4 ? 95 : CGFloat(pages.count * 22))
+            if preview.shortcutCount > 0 {
+                Text("Shortcut buttons to reassign: \(preview.shortcutCount)")
+            }
+            if preview.omittedActionCount > 0 {
+                Text("Unsupported actions removed: \(preview.omittedActionCount)")
+            }
+            if preview.omittedImageCount > 0 {
+                Text("External button images not imported: \(preview.omittedImageCount)")
+            }
+            Text(preview.replacesExisting
+                 ? "This replaces the editor layout and saves a backup. The original file is unchanged."
+                 : "The original file is unchanged.")
+            Text("StreamDock stays offline. Importing does not authorize actions or Shortcuts.")
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
+                if preview.replacesExisting {
+                    Button("Back Up and Replace", action: confirm).buttonStyle(.borderedProminent)
+                } else {
+                    Button("Import Layout", action: confirm).buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 480)
     }
 }
 
@@ -202,6 +256,7 @@ private struct PageSidebar: View {
 
 private struct DeckEditorView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.openSettings) private var openSettings
 
     private var header: some View {
         HStack {
@@ -245,8 +300,15 @@ private struct DeckEditorView: View {
                     if !profile.controls.isEmpty { BottomButtonRow(profile: profile) }
                     if profile.supportsColor || profile.supportsReset || profile.supportsLEDBrightness {
                         Divider()
-                        LightingEditor(profile: profile, settings: $model.configuration.settings)
-                            .disabled(model.isHardwareDiagnostic)
+                        if model.isLocalTrial {
+                            LightingEditor(profile: profile, settings: $model.configuration.settings, compact: true)
+                                .disabled(model.isHardwareDiagnostic)
+                        } else if !model.isHardwareDiagnostic {
+                            Button("Lighting Settings…", systemImage: "lightbulb") {
+                                model.settingsPane = .deck
+                                openSettings()
+                            }
+                        }
                     }
                 } else {
                     Text("Choose a supported device model and save to connect. Your layout is preserved.")
@@ -515,9 +577,10 @@ private extension Color {
     }
 }
 
-private struct LightingEditor: View {
+struct LightingEditor: View {
     let profile: DeviceProfile
     @Binding var settings: DeckSettings
+    var compact = false
     private var lighting: DeckLighting { settings.lighting }
     private enum Mode { case unchanged, deviceDefault, off, solid }
 
@@ -549,10 +612,13 @@ private struct LightingEditor: View {
     }
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 16) { controls }
-                .fixedSize(horizontal: true, vertical: false)
-            VStack(alignment: .leading, spacing: 8) { controls }
+        if compact {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) { controls }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 8) { controls }
+            }
+        } else {
+            controls
         }
     }
 
@@ -560,7 +626,7 @@ private struct LightingEditor: View {
         Group {
             if profile.supportsColor || profile.supportsReset {
                 HStack {
-                    Picker("Device lighting", selection: mode) {
+                    Picker(compact ? "Device lighting" : "Effect", selection: mode) {
                         if !supportsCurrentMode {
                             Text("Saved mode unavailable").tag(Mode.unchanged)
                         } else if lighting == .unchanged {
@@ -573,7 +639,7 @@ private struct LightingEditor: View {
                         }
                     }
                     if profile.supportsColor, case let .solid(rgb) = lighting {
-                        ColorPicker("RGB", selection: Binding(get: {
+                        ColorPicker(compact ? "RGB" : "Color", selection: Binding(get: {
                             Color(.sRGB, red: Double(rgb.red) / 255, green: Double(rgb.green) / 255,
                                   blue: Double(rgb.blue) / 255)
                         }, set: { color in
