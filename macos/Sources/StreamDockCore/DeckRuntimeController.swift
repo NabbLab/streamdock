@@ -2,6 +2,31 @@ import AppKit
 import Foundation
 import os
 
+enum LightingEvent {
+    case connected, saved, sleep, wake
+
+    func brightness(for settings: DeckSettings, asleep: Bool, diagnostic: Bool) -> UInt8? {
+        guard self != .sleep, !asleep, !diagnostic,
+              settings.lighting != .unchanged, settings.lighting != .off else { return nil }
+        return UInt8(settings.effectiveLEDBrightness)
+    }
+
+    func output(for setting: DeckLighting, asleep: Bool, diagnostic: Bool) -> LightingOutput? {
+        guard !diagnostic, setting != .unchanged else { return nil }
+        if asleep { return self == .saved ? nil : .color(.black) }
+        switch setting {
+        case .unchanged: return nil
+        case .deviceDefault: return .reset
+        case .off: return .color(.black)
+        case let .solid(color): return .color(color)
+        }
+    }
+}
+
+enum LightingOutput: Equatable {
+    case reset, color(DeckRGB)
+}
+
 struct ButtonPressFilter {
     private var downPositions: Set<Int> = []
 
@@ -43,7 +68,7 @@ private enum HeartbeatFailure: Sendable {
 /// transport serializes this with image uploads, so CONNECT can never split a
 /// BAT/raw/STP transaction.
 private final class DeviceHeartbeat: @unchecked Sendable {
-    private let device: StreamDockHIDDevice
+    private let device: any DeckDriver
     private let queue = DispatchQueue(label: "com.streamdock.heartbeat", qos: .userInitiated)
     private let onSuccess: @MainActor @Sendable () -> Void
     private let onFailure: @MainActor @Sendable (HeartbeatFailure) -> Void
@@ -55,7 +80,7 @@ private final class DeviceHeartbeat: @unchecked Sendable {
     private var activity: NSObjectProtocol?
 
     init(
-        device: StreamDockHIDDevice,
+        device: any DeckDriver,
         interval: TimeInterval,
         onSuccess: @escaping @MainActor @Sendable () -> Void,
         onFailure: @escaping @MainActor @Sendable (HeartbeatFailure) -> Void
@@ -155,11 +180,39 @@ private final class DeviceHeartbeat: @unchecked Sendable {
 }
 
 @MainActor
+final class PressFlashes {
+    private var pending: [Int: Task<Void, Never>] = [:]
+
+    func contains(_ position: Int) -> Bool { pending[position] != nil }
+
+    @discardableResult
+    func begin(at position: Int, duration: Duration = .milliseconds(200),
+               restore: @escaping @MainActor () -> Void) -> Task<Void, Never> {
+        pending[position]?.cancel()
+        let task = Task { [weak self] in
+            do { try await Task.sleep(for: duration) } catch { return }
+            // Cancellation and restoration run on the same actor, without a suspension between them.
+            guard let self, !Task.isCancelled else { return }
+            self.pending[position] = nil
+            restore()
+        }
+        pending[position] = task
+        return task
+    }
+
+    func cancelAll() {
+        for task in pending.values { task.cancel() }
+        pending.removeAll()
+    }
+}
+
+@MainActor
 public final class DeckRuntimeController {
     public var onStatusChange: ((String) -> Void)?
     public var onExecutableAction: ((KeyConfiguration) -> Void)?
 
-    private let device: StreamDockHIDDevice
+    private var device: any DeckDriver
+    private let makeDriver: ((String) -> (any DeckDriver)?)?
     private var configuration = DeckConfiguration()
     private var activePageIndex = 0
     private var heartbeat: DeviceHeartbeat?
@@ -168,29 +221,164 @@ public final class DeckRuntimeController {
     private var asleep = false
     private var restoreSleepAfterReconnect = false
     private var lastActivity = Date()
+    private let audio = DeckAudio()
+    private var displayedMute: Bool?
+    private let flashes = PressFlashes()
     private var activeKeyIDs: Set<UUID> = []
     private var pressFilter = ButtonPressFilter()
+    private var hardwareDiagnostic = false
     private let logger = Logger(subsystem: "com.stevemurr.StreamDock", category: "Runtime")
 
-    public init(device: StreamDockHIDDevice = .init()) {
-        self.device = device
+    // Sampled on the HID callback thread. Nil until a complete editor display is ready.
+    private let displayGeneration = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+    private var session: UUID?
+    private var profile: DeviceProfile { device.profile }
+
+    public convenience init() {
+        self.init(driver: StreamDockHIDDevice(), makeDriver: { id in
+            DeviceProfile.supported.first { $0.id == id }.map { StreamDockHIDDevice(profile: $0) }
+        }, launch: Self.launchEditorCommand)
     }
 
-    public func start(configuration: DeckConfiguration) {
+    public convenience init(device: StreamDockHIDDevice) {
+        self.init(driver: device, launch: Self.launchEditorCommand)
+    }
+
+    public private(set) lazy var editorCatalog = ShortcutLibrary.editorCatalog(console: { [weak self] in
+        guard let self else { return false }
+        guard self.editorSession(.localShortcuts) else {
+            if self.editor { self.endEditorConnection(status: "Offline · local login not confirmed") }
+            return false
+        }
+        return true
+    }, launch: launch)
+    private static let launchEditorCommand: ShortcutLibrary.EditorLaunch = { command, allowed, finish in
+        command.launchIfAllowed(allowed, completion: finish)
+    }
+    private let launch: ShortcutLibrary.EditorLaunch
+    private let editorSession: @Sendable (EditorPolicy) -> Bool
+
+    init(driver device: any DeckDriver,
+         makeDriver: ((String) -> (any DeckDriver)?)? = nil,
+         launch: @escaping ShortcutLibrary.EditorLaunch = { _, _, finish in finish(nil) },
+         editorSession: @escaping @Sendable (EditorPolicy) -> Bool = { $0.currentAccess() }) {
+        self.launch = launch
+        self.editorSession = editorSession
+        self.device = device
+        self.makeDriver = makeDriver
+    }
+
+    private var localTrial = false
+    private var editorPolicy: EditorPolicy?
+    private var lastModeWasEditor = false
+    private var editor: Bool { editorPolicy != nil }
+    public var onEditorAccessLost: (() -> Void)?
+    private var sessionCheck: Task<Void, Never>?
+
+    private func checkAccess() -> Bool {
+        guard let editorPolicy, !editorSession(editorPolicy) else { return true }
+        endEditorConnection(status: editorPolicy == .strict ? "Offline · unlock not confirmed" : "Offline · local login not confirmed")
+        return false
+    }
+
+    private func endEditorConnection(status: String) {
+        endSession()
+        onEditorAccessLost?()
+        onStatusChange?(status)
+    }
+
+
+    public func start(configuration: DeckConfiguration, hardwareDiagnostic: Bool = false,
+                      localTrial: Bool = false, editor: Bool = false) {
+        if editor {
+            startEditor(configuration: configuration)
+        } else {
+            begin(configuration: configuration, hardwareDiagnostic: hardwareDiagnostic,
+                  localTrial: localTrial, editorPolicy: nil)
+        }
+    }
+
+    public func startEditor(configuration: DeckConfiguration, policy: EditorPolicy = .strict) {
+        begin(configuration: configuration, hardwareDiagnostic: false, localTrial: false, editorPolicy: policy)
+    }
+
+    private func begin(configuration: DeckConfiguration, hardwareDiagnostic: Bool,
+                       localTrial: Bool, editorPolicy: EditorPolicy?) {
+        endSession()
+        self.editorPolicy = editorPolicy
+        lastModeWasEditor = editorPolicy != nil
+        let editor = editorPolicy != nil
+        guard checkAccess() else { return }
+        if editor { activePageIndex = 0 }
+        self.localTrial = localTrial
         self.configuration = configuration
-        device.setButtonHandler { [weak self] position, isDown in
-            Task { @MainActor in self?.handle(position: position, isDown: isDown) }
+        self.hardwareDiagnostic = hardwareDiagnostic
+        let id = configuration.settings.deviceModel
+        let selected = makeDriver == nil ? device : makeDriver?(id)
+        guard let selected, selected.profile.id == id else {
+            if editor { endEditorConnection(status: "Offline · unsupported model"); return }
+            onStatusChange?("Unsupported device model · choose a supported model and save")
+            return
+        }
+        device = selected
+        let token = UUID()
+        session = token
+        if editor {
+            sessionCheck = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                    guard self?.session == token, self?.checkAccess() == true else { return }
+                }
+            }
+        }
+        // Invalidate queued presses immediately, even before MainActor processes removal.
+        let revoked = OSAllocatedUnfairLock(initialState: false)
+        let revision = editorCatalog.revision
+        device.setButtonHandler { [weak self, editorSession, displayGeneration] position, isDown in
+            let display = displayGeneration.withLock { $0 }
+            let receipt = revision.withLock { $0 }
+            if hardwareDiagnostic, position == 0 {
+                Self.diagnosticEvent(isDown ? "hid_down" : "hid_up")
+            }
+            let received: DeckSession = hardwareDiagnostic || !isDown || editor
+                ? .unknown : .current(localTrial: localTrial)
+            if let editorPolicy, !editorSession(editorPolicy) {
+                revoked.withLock { $0 = true }
+            }
+            Task { @MainActor in
+                guard let self, self.session == token else { return }
+                if editor, revoked.withLock({ $0 }) {
+                    self.endEditorConnection(status: "Offline · connection access lost")
+                    return
+                }
+                if editor {
+                    guard self.checkAccess() else { return }
+                    guard self.device.isConnected else { self.deviceWasRemoved(); return }
+                }
+                // Track releases and held buttons even when the display changed.
+                guard self.pressFilter.accepts(position: position, isDown: isDown) else { return }
+                if editor {
+                    guard let display, displayGeneration.withLock({ $0 == display }) else { return }
+                }
+                self.handle(position: position, isDown: isDown, received: received) { id in
+                    guard editorPolicy == .localShortcuts, let display else { return }
+                    self.runEditorShortcut(id, token: token, receipt: receipt, display: display, revoked: revoked)
+                }
+            }
         }
         device.setRemovalHandler { [weak self] in
-            Task { @MainActor in self?.deviceWasRemoved() }
+            if editor { revoked.withLock { $0 = true } }
+            Task { @MainActor in
+                guard let self, self.session == token else { return }
+                self.deviceWasRemoved()
+            }
         }
-        installPowerObservers()
-        heartbeat?.stop()
+        installPowerObservers(token: token)
         let heartbeat = DeviceHeartbeat(
             device: device,
             interval: configuration.settings.keepaliveSeconds,
-            onSuccess: { [weak self] in self?.autoSleepIfIdle() },
-            onFailure: { [weak self] failure in self?.heartbeatFailed(failure) }
+            onSuccess: { [weak self] in if self?.session == token { self?.autoSleepIfIdle() } },
+            onFailure: { [weak self] failure in if self?.session == token { self?.heartbeatFailed(failure) } }
         )
         self.heartbeat = heartbeat
         heartbeat.start()
@@ -198,57 +386,136 @@ public final class DeckRuntimeController {
     }
 
     public func stop() {
+        if session != nil, configuration.settings.clearOnExit, editorPolicy.map(editorSession) ?? true {
+            try? device.clearAll()
+        }
+        endSession()
+        onStatusChange?("Stopped")
+    }
+
+    private func endSession() {
+        displayGeneration.withLock { $0 = nil }
+        editorPolicy = nil
+        guard session != nil else { return }
+        session = nil
+        sessionCheck?.cancel()
+        sessionCheck = nil
+        flashes.cancelAll()
         reconnectTask?.cancel()
         reconnectTask = nil
         heartbeat?.stop()
         heartbeat = nil
         removePowerObservers()
-        if configuration.settings.clearOnExit { try? device.clearAll() }
         device.disconnect()
         device.setButtonHandler(nil)
         device.setRemovalHandler(nil)
         pressFilter.reset()
         asleep = false
         restoreSleepAfterReconnect = false
-        onStatusChange?("Stopped")
     }
 
     public func update(configuration: DeckConfiguration) {
-        let previousName = activePage?.name
+        guard (!lastModeWasEditor || session != nil), checkAccess() else { return }
+        flashes.cancelAll()
+        let changedModel = self.configuration.settings.deviceModel != configuration.settings.deviceModel
+        if changedModel && editor {
+            endEditorConnection(status: "Offline · model changed")
+            return
+        }
+        if changedModel { endSession() }
+        let previousPage = activePage
+        if editor, !asleep { displayGeneration.withLock { $0 = nil } }
         self.configuration = configuration
         heartbeat?.updateInterval(configuration.settings.keepaliveSeconds)
         lastActivity = Date()
-        if let previousName,
-           let preserved = configuration.pages.firstIndex(where: { $0.name == previousName }) {
+        if let previousPage,
+           let preserved = configuration.pages.firstIndex(where: { $0.id == previousPage.id })
+                ?? configuration.pages.firstIndex(where: { $0.name == previousPage.name }) {
             activePageIndex = preserved
         } else {
             activePageIndex = 0
         }
-        guard device.isConnected, !asleep else { return }
+        if changedModel {
+            start(configuration: configuration, hardwareDiagnostic: hardwareDiagnostic, localTrial: localTrial)
+            return
+        }
+        guard session != nil, device.isConnected, !asleep else { return }
         do {
             try device.setBrightness(configuration.settings.brightness)
             try renderActivePage()
+            applyLighting(.saved)
         } catch {
             handleOperationalError(error)
         }
     }
 
+    private func applyLighting(_ event: LightingEvent) {
+        guard let output = event.output(for: configuration.settings.lighting, asleep: asleep,
+                                       diagnostic: hardwareDiagnostic) else { return }
+        do {
+            switch output {
+            case .reset:
+                guard profile.supportsReset else { return }
+                try device.resetLighting()
+            case let .color(color):
+                guard profile.supportsColor else { return }
+                try device.setLighting(color)
+            }
+            if profile.supportsLEDBrightness, let percent = event.brightness(for: configuration.settings, asleep: asleep,
+                                               diagnostic: hardwareDiagnostic) {
+                try device.setLEDBrightness(percent)
+            }
+        }
+        catch { logger.error("Optional deck lighting write failed: \(error.localizedDescription)") }
+    }
+
     public func renderActivePage() throws {
-        guard let page = activePage else { return }
+        if editor { displayGeneration.withLock { $0 = nil } }
+        guard session != nil, let page = activePage else { return }
+        let needsMute = !hardwareDiagnostic && page.keys.contains {
+            profile.displayPositions.contains($0.position) && $0.trigger == .native(.mute)
+        }
+        displayedMute = needsMute ? try? audio.readMute() : nil
         try device.clearAll()
+        for key in page.keys.sorted(by: { $0.position < $1.position }) {
+            try renderKey(key)
+        }
+        if editor { displayGeneration.withLock { $0 = UUID() } }
+        onStatusChange?("Connected")
+    }
+
+    private func renderKey(_ key: KeyConfiguration) throws {
+        guard profile.displayPositions.contains(key.position) else { return }
         let base = configuration.settings.resourceRoot.map {
             URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath, isDirectory: true)
         } ?? ConfigurationStore.defaultConfigurationURL.deletingLastPathComponent()
-        for key in page.keys.sorted(by: { $0.position < $1.position }) {
-            guard StreamDockProtocol.positionToSlot.indices.contains(key.position) else { continue }
-            let jpeg = try KeyFaceRenderer.jpegData(
-                for: key,
-                baseDirectory: base,
-                isActive: activeKeyIDs.contains(key.id)
-            )
-            try device.setImage(position: key.position, jpeg: jpeg)
+        let face = DeckKeyPresentation(key: key, muted: displayedMute, active: activeKeyIDs.contains(key.id))
+        let jpeg = try KeyFaceRenderer.jpegData(
+            for: face.key,
+            baseDirectory: base,
+            size: profile.keyPixelSize,
+            isActive: face.isActive,
+            flashing: flashes.contains(key.position)
+        )
+        try device.setImage(position: key.position, jpeg: jpeg)
+    }
+
+    private func flash(_ key: KeyConfiguration) {
+        guard profile.displayPositions.contains(key.position),
+              configuration.settings.pressFlash, device.isConnected else { return }
+        // Navigation and sleep replace the display immediately.
+        switch key.trigger {
+        case .switchPage, .sleepDeck: return
+        default: break
         }
-        onStatusChange?("Connected · \(page.name) · \(page.keys.count) keys")
+        let position = key.position
+        flashes.begin(at: position) { [weak self] in
+            guard let self, device.isConnected, !asleep,
+                  let current = activePage?.keys.first(where: { $0.position == position && $0.id == key.id })
+            else { return }
+            do { try renderKey(current) } catch { handleOperationalError(error) }
+        }
+        do { try renderKey(key) } catch { handleOperationalError(error) }
     }
 
     private var activePage: DeckPage? {
@@ -262,16 +529,21 @@ public final class DeckRuntimeController {
     public func updateActiveKeyIDs(_ keyIDs: Set<UUID>) {
         guard activeKeyIDs != keyIDs else { return }
         activeKeyIDs = keyIDs
-        guard device.isConnected, !asleep else { return }
+        guard session != nil, device.isConnected, !asleep else { return }
         do { try renderActivePage() } catch { handleOperationalError(error) }
     }
 
     /// Puts the deck's displays to sleep; the next hardware press wakes it.
     public func sleepDeck() {
-        guard device.isConnected, !asleep else { return }
+        guard session != nil, device.isConnected, !asleep else { return }
         do {
+            if editor { displayGeneration.withLock { $0 = nil } }
             try device.sleepDisplay()
+            flashes.cancelAll()
             asleep = true
+            // A sleeping deck accepts wake-only presses, including after an asleep save.
+            if editor { displayGeneration.withLock { $0 = UUID() } }
+            applyLighting(.sleep)
             onStatusChange?("Deck asleep · press any key to wake")
         } catch { handleOperationalError(error) }
     }
@@ -287,6 +559,7 @@ public final class DeckRuntimeController {
     }
 
     private func connectIfNeeded() {
+        guard session != nil, checkAccess() else { return }
         reconnectTask?.cancel()
         reconnectTask = nil
         guard !device.isConnected else {
@@ -294,6 +567,7 @@ public final class DeckRuntimeController {
             return
         }
         do {
+            flashes.cancelAll()
             try device.connect()
             try device.initialize(brightness: configuration.settings.brightness)
             pressFilter.reset()
@@ -305,15 +579,23 @@ public final class DeckRuntimeController {
                 asleep = true
                 onStatusChange?("Deck asleep · press any key to wake")
             }
+            applyLighting(.connected)
             restoreSleepAfterReconnect = false
             heartbeat?.connected()
             logger.info("Runtime connection initialized")
+        } catch HIDDeviceError.ambiguousDevice {
+            if editor { endEditorConnection(status: "Multiple matching devices · connect only one"); return }
+            heartbeat?.pause()
+            onStatusChange?("Multiple matching devices · connect only one")
+            scheduleReconnect(after: 2)
         } catch HIDDeviceError.deviceNotFound {
+            if editor { endEditorConnection(status: "Device not connected · choose Connect to retry"); return }
             heartbeat?.pause()
             device.disconnect()
             onStatusChange?("Device not connected · retrying")
             scheduleReconnect(after: 2)
         } catch {
+            if editor { endEditorConnection(status: "Connection failed · choose Connect to retry"); return }
             heartbeat?.pause()
             device.disconnect()
             report(error)
@@ -321,22 +603,60 @@ public final class DeckRuntimeController {
         }
     }
 
-    private func handle(position: Int, isDown: Bool) {
+    private func runEditorShortcut(_ selection: UUID?, token: UUID, receipt: Int, display: UUID,
+                                   revoked: OSAllocatedUnfairLock<Bool>) {
+        let revision = editorCatalog.revision
+        guard revision.withLock({ $0 == receipt }),
+              let id = editorCatalog.reserveSelection(selection) else {
+            onStatusChange?("Shortcut unavailable or busy · check selection and refresh")
+            return
+        }
+        let reserved = revision.withLock { $0 }
+        launch(.run(id), {
+            self.session == token && self.editorPolicy == .localShortcuts &&
+                self.device.isConnected && self.checkAccess() &&
+                self.session == token && self.editorPolicy == .localShortcuts &&
+                self.displayGeneration.withLock { $0 == display } &&
+                revision.withLock { $0 == reserved } && !revoked.withLock { $0 }
+        }) { [weak self, editorCatalog] result in
+            editorCatalog.releaseSelection()
+            guard self?.session == token else { return }
+            self?.onStatusChange?(result == nil ? "Shortcut denied or failed" : "Connected")
+        }
+    }
+
+    private func handle(position: Int, isDown: Bool, received: DeckSession, editorRun: (UUID?) -> Void) {
         lastActivity = Date()
-        guard pressFilter.accepts(position: position, isDown: isDown) else { return }
+        guard profile.displayPositions.contains(position) || profile.control(at: position) != nil else { return }
+        let binding = activePage?.keys.first { $0.position == position }
+        if let editorPolicy {
+            guard isDown, editorPolicy.permitsPhysicalKey(asleep ? nil : binding) else { return }
+        } else if !hardwareDiagnostic {
+            let action = asleep ? nil : binding
+            guard received.permits(.physical, key: action),
+                  DeckSession.current(localTrial: localTrial).permits(.physical, key: action) else { return }
+        }
         if asleep {
+            if hardwareDiagnostic, position == 0 { Self.diagnosticEvent("wake_only") }
             do {
+                if editor { displayGeneration.withLock { $0 = nil } }
                 try device.wake()
                 try device.setBrightness(configuration.settings.brightness)
                 asleep = false
                 try renderActivePage()
+                applyLighting(.wake)
             } catch { handleOperationalError(error) }
             return
         }
-        guard let key = activePage?.keys.first(where: { $0.position == position }) else {
-            if let target = Self.bottomButtonTargets[position] { switchPage(target) }
+        if hardwareDiagnostic {
+            if position == 0, binding?.trigger == KeyTrigger.none { Self.diagnosticEvent("noop_dispatch") }
             return
         }
+        if let target = profile.fallback(at: position, binding: binding) {
+            switchPage(target)
+            return
+        }
+        guard let key = binding else { return }
         switch key.trigger {
         case .sleepDeck:
             sleepDeck()
@@ -344,17 +664,61 @@ public final class DeckRuntimeController {
             switchPage(target)
         case .none:
             break
+        case let .shortcut(id):
+            if editor {
+                editorRun(key.shortcutToken == nil ? nil : id)
+                break
+            }
+            let library = localTrial ? ShortcutLibrary.localTrial : ShortcutLibrary.shared
+            if library.isLoading {
+                onStatusChange?("Shortcuts are loading. Press again in a moment.")
+                break
+            }
+            let token = session
+            library.press(id) { [weak self] success in
+                guard self?.session == token else { return }
+                if !success { self?.onStatusChange?("Shortcut unavailable, busy or failed") }
+                else if let self, self.device.isConnected, !self.asleep, self.activePage != nil {
+                    self.onStatusChange?("Connected")
+                }
+            }
+        case let .native(action):
+            perform(action)
         case .launchApplication, .shellCommand, .inlineScript, .scriptFile, .caffeinate:
             onExecutableAction?(key)
         }
+        flash(key)
     }
 
-    /// Built-in bindings for the screenless bottom buttons (left/middle/right
-    /// -> previous page / first page / next page). A configured key at the
-    /// same position overrides these.
-    private static let bottomButtonTargets: [Int: String] = Dictionary(
-        uniqueKeysWithValues: zip(StreamDockProtocol.bottomButtonPositions, ["prev", "first", "next"])
-    )
+    private func perform(_ action: NativeAction) {
+        switch action {
+        case .mute:
+            let result = try? audio.toggleMute()
+            displayedMute = result?.muted
+            guard session != nil, let page = activePage else { return }
+            do {
+                for key in page.keys where key.trigger == .native(.mute) {
+                    try renderKey(key)
+                }
+            } catch {
+                handleOperationalError(error)
+                return
+            }
+            if result?.changed == true {
+                onStatusChange?("Connected")
+            } else {
+                onStatusChange?("Mute unsupported or failed")
+            }
+        case .volumeUp, .volumeDown:
+            do { try audio.adjust(up: action == .volumeUp) }
+            catch { onStatusChange?("Volume unsupported or failed") }
+        }
+    }
+
+    nonisolated private static func diagnosticEvent(_ event: String) {
+        let timestamp = Date().timeIntervalSince1970
+        FileHandle.standardError.write(Data("M18_DIAGNOSTIC \(timestamp) position=0 \(event)\n".utf8))
+    }
 
     /// Switches to a page by name (case-insensitive) or to "next"/"prev"/"first".
     /// Works without a connected device — the page change simply takes effect
@@ -363,20 +727,21 @@ public final class DeckRuntimeController {
     public func switchPage(_ target: String) -> Bool {
         let count = configuration.pages.count
         guard count > 0 else { return false }
-        if target == "next" {
-            activePageIndex = (activePageIndex + 1) % count
-        } else if target == "prev" {
-            activePageIndex = (activePageIndex - 1 + count) % count
-        } else if target == "first" {
-            activePageIndex = 0
-        } else if let index = configuration.pages.firstIndex(where: {
-            $0.name.caseInsensitiveCompare(target) == .orderedSame
-        }) {
-            activePageIndex = index
-        } else {
-            onStatusChange?("Unknown page: \(target)")
-            return false
+        let destination: Int
+        switch DeckConfiguration.Navigation(rawValue: target) {
+        case .next: destination = (activePageIndex + 1) % count
+        case .prev: destination = (activePageIndex - 1 + count) % count
+        case .first: destination = 0
+        case nil:
+            guard let index = configuration.namedPageIndex(target) else {
+                onStatusChange?("Unknown page: \(target)")
+                return false
+            }
+            destination = index
         }
+        if editor, !asleep { displayGeneration.withLock { $0 = nil } }
+        activePageIndex = destination
+        flashes.cancelAll()
         if device.isConnected, !asleep {
             do { try renderActivePage() } catch { handleOperationalError(error) }
         }
@@ -400,6 +765,11 @@ public final class DeckRuntimeController {
     }
 
     private func beginRecovery(status: String, reconnectAfter delay: TimeInterval) {
+        if editor {
+            endEditorConnection(status: "Connection lost · choose Connect to retry")
+            return
+        }
+        flashes.cancelAll()
         restoreSleepAfterReconnect = restoreSleepAfterReconnect || asleep
         asleep = false
         heartbeat?.pause()
@@ -431,22 +801,38 @@ public final class DeckRuntimeController {
         }
     }
 
-    private func installPowerObservers() {
+    private func installPowerObservers(token: UUID) {
         guard powerObservers.isEmpty else { return }
         let center = NSWorkspace.shared.notificationCenter
+        if editor {
+            powerObservers.append(center.addObserver(
+                forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard self?.session == token else { return }
+                    self?.endEditorConnection(status: "Offline · console session changed")
+                }
+            })
+        }
         powerObservers.append(center.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.systemWillSleep() }
+            MainActor.assumeIsolated {
+                guard self?.session == token else { return }
+                self?.systemWillSleep()
+            }
         })
         powerObservers.append(center.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.systemDidWake() }
+            MainActor.assumeIsolated {
+                guard self?.session == token else { return }
+                self?.systemDidWake()
+            }
         })
     }
 
@@ -457,6 +843,11 @@ public final class DeckRuntimeController {
     }
 
     private func systemWillSleep() {
+        if editor {
+            endEditorConnection(status: "Offline after sleep · choose Connect to resume")
+            return
+        }
+        flashes.cancelAll()
         logger.info("System sleep: closing HID session")
         restoreSleepAfterReconnect = restoreSleepAfterReconnect || asleep
         reconnectTask?.cancel()
@@ -469,6 +860,10 @@ public final class DeckRuntimeController {
     }
 
     private func systemDidWake() {
+        if editor {
+            endEditorConnection(status: "Offline after wake · choose Connect to resume")
+            return
+        }
         logger.info("System wake: scheduling fresh HID session")
         onStatusChange?("Mac woke · reconnecting deck")
         scheduleReconnect(after: 1)
@@ -476,5 +871,30 @@ public final class DeckRuntimeController {
 
     private func report(_ error: Error) {
         onStatusChange?(error.localizedDescription)
+    }
+}
+
+struct DeckKeyPresentation: Equatable {
+    let key: KeyConfiguration
+    let isActive: Bool
+
+    init(key: KeyConfiguration, muted: Bool?, active: Bool) {
+        var face = key
+        if key.trigger == .native(.mute) {
+            face.image = nil
+            if key.label.isEmpty || key.label == "Mute" {
+                face.label = muted == true ? "Unmute" : "Mute"
+            }
+            if let muted {
+                face.icon = muted ? "speaker.slash" : "speaker.wave.2"
+            } else {
+                face.icon = "questionmark.circle"
+                face.color = "#874500"
+            }
+            isActive = false
+        } else {
+            isActive = active
+        }
+        self.key = face
     }
 }

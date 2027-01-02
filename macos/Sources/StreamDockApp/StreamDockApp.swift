@@ -5,17 +5,63 @@ import StreamDockCore
 import SwiftUI
 
 @main
-struct StreamDockApplication: App {
+enum StreamDockApplication {
+    @MainActor static func main() {
+        if #available(macOS 15, *) {
+            BackgroundCapableApp.main()
+        } else {
+            StandardApp.main()
+        }
+    }
+}
+
+private struct StandardApp: App {
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        Window("StreamDock", id: "editor") {
-            ContentView()
-                .environmentObject(model)
-                .frame(minWidth: 980, minHeight: 640)
-        }
-        .defaultSize(width: 1180, height: 760)
+        EditorScene(model: model)
+        AppServices(model: model)
+    }
+}
 
+@available(macOS 15, *)
+private struct BackgroundCapableApp: App {
+    @StateObject private var model = AppModel()
+
+    var body: some Scene {
+        EditorScene(model: model)
+            .defaultLaunchBehavior(model.isBackgroundTrial ? .suppressed : .automatic)
+            .restorationBehavior(model.isBackgroundTrial ? .disabled : .automatic)
+        AppServices(model: model)
+    }
+}
+
+private struct EditorScene: Scene {
+    @ObservedObject var model: AppModel
+
+    var body: some Scene {
+        Window("StreamDock", id: "editor") {
+            if model.isShortcutPreview {
+                ShortcutPreviewView()
+                    .frame(minWidth: 480, idealWidth: 580, minHeight: 400, idealHeight: 460)
+            } else if model.isLocalTrial && !model.trialReady {
+                Text(model.deviceStatus).padding()
+            } else {
+                ContentView()
+                    .environmentObject(model)
+                    .frame(minWidth: 980, minHeight: 640)
+            }
+        }
+        .defaultSize(width: model.isShortcutPreview ? 580 : 1180,
+                     height: model.isShortcutPreview ? 460 : 760)
+
+    }
+}
+
+private struct AppServices: Scene {
+    @ObservedObject var model: AppModel
+
+    var body: some Scene {
         MenuBarExtra {
             MenuBarContent()
                 .environmentObject(model)
@@ -30,9 +76,16 @@ struct StreamDockApplication: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView()
-                .environmentObject(model)
-                .frame(width: 560, height: 620)
+            if model.isShortcutPreview {
+                Text("Settings aren’t available in the Shortcut preview.")
+                    .padding(24)
+            } else if model.isLocalTrial {
+                Text("Settings are unavailable in the local trial.").padding(24)
+            } else {
+                SettingsView()
+                    .environmentObject(model)
+                    .frame(width: 560, height: 620)
+            }
         }
     }
 }
@@ -46,7 +99,17 @@ private struct MenuBarContent: View {
             Text(model.deviceStatus)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
+                .lineLimit(model.isLocalTrial ? nil : 2)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.isLocalTrial {
+                Divider()
+                Text("Physical keys work while the screen is locked.")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                if #available(macOS 15, *), let fixture = LocalTrial.workspace {
+                    TrialLogin(fixture: fixture, ready: model.trialReady)
+                }
+            }
             Divider()
             Text("Active Actions")
                 .font(.headline)
@@ -81,6 +144,7 @@ private struct MenuBarContent: View {
                     NSApp.activate(ignoringOtherApps: true)
                     model.isShowingSecrets = true
                 }
+                .disabled(model.isShortcutPreview || model.isLocalTrial || model.isEditor)
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }
             }
@@ -116,12 +180,29 @@ struct SettingsView: View {
                 .accessibilityIdentifier("screen-off-picker")
 
                 Button("Save Configuration") { model.save() }
-                    .disabled(!model.isDirty)
+                    .disabled(!model.isDirty || model.editorLoadFailed || model.isHardwareDiagnostic)
                     .accessibilityIdentifier("settings-save-button")
             }
 
+            if model.isEditor {
+                Section("Offline editor") {
+                    Text(model.configurationURL.path).textSelection(.enabled)
+                    Text("Physical Shortcuts require separate consent each connection. Direct commands, scripts, apps, login and phone controls are unavailable.")
+                }
+            } else {
+                liveSettings
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+    }
+
+    @ViewBuilder
+    private var liveSettings: some View {
+        Group {
             Section("Application") {
                 Toggle("Launch StreamDock at login", isOn: $settings.launchAtLogin)
+                    .disabled(!model.isLive)
                     .onChange(of: settings.launchAtLogin) { _, enabled in
                         do {
                             if enabled {
@@ -169,8 +250,6 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
-        .padding()
     }
 
     private var brightness: Binding<Double> {
@@ -180,7 +259,6 @@ struct SettingsView: View {
                 let brightness = Int($0)
                 guard model.configuration.settings.brightness != brightness else { return }
                 model.configuration.settings.brightness = brightness
-                model.isDirty = true
             }
         )
     }
@@ -191,7 +269,6 @@ struct SettingsView: View {
             set: { newValue in
                 guard model.configuration.settings.screenOffAfterSeconds != newValue else { return }
                 model.configuration.settings.screenOffAfterSeconds = newValue
-                model.isDirty = true
             }
         )
     }
@@ -202,7 +279,6 @@ struct SettingsView: View {
             set: { enabled in
                 guard model.configuration.settings.webServerEnabled != enabled else { return }
                 model.configuration.settings.webServerEnabled = enabled
-                model.isDirty = true
             }
         )
     }
@@ -213,7 +289,6 @@ struct SettingsView: View {
             set: { port in
                 guard model.configuration.settings.webServerPort != port else { return }
                 model.configuration.settings.webServerPort = port
-                model.isDirty = true
             }
         )
     }
@@ -246,4 +321,120 @@ struct SettingsView: View {
 @MainActor
 private final class SettingsModel: ObservableObject {
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+}
+
+struct TrialLogin: View {
+    let fixture: LocalTrial.Fixture
+    let ready: Bool
+    @State private var status = SMAppService.mainApp.status
+    @State private var record = Self.saved
+    @State private var failure: String?
+
+    private static let key = "LocalTrialLoginV1"
+
+    // Read only the persisted app domain, excluding argument and registration defaults.
+    private static var saved: [String: String]? {
+        guard let id = Bundle.main.bundleIdentifier else { return nil }
+        return UserDefaults.standard.persistentDomain(forName: id)?[key] as? [String: String]
+    }
+
+    static func startup(_ environment: [String: String]) -> [String: String]? {
+        guard #available(macOS 15, *) else { return nil }
+        return LocalTrial.workspace?.loginEnvironment(environment: environment, consent: saved,
+                                                     serviceEnabled: SMAppService.mainApp.status == .enabled)
+    }
+
+    private var pendingRemoval: [String: String] {
+        var value = fixture.loginIdentity
+        value["remove"] = "true"
+        return value
+    }
+
+    private var optedIn: Bool { record == fixture.loginIdentity }
+    private var canRegister: Bool {
+        ready && record == nil && LocalTrial.canRequestLoginRegistration(status: status)
+    }
+
+    private var detail: String {
+        if record == pendingRemoval { return "Off. Retry removal of the login item." }
+        guard optedIn else {
+            if record != nil || !LocalTrial.canRequestLoginRegistration(status: status) {
+                return "Off. Check existing login items or another copy of StreamDock."
+            }
+            return ready ? "Off" : "Off. Restore the layout and relaunch to enable."
+        }
+        switch status {
+        case .enabled: return "Enabled"
+        case .requiresApproval: return "Approval required in System Settings → General → Login Items."
+        default: return "Off in macOS. Turn off here to clear consent before retrying."
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("Launch at Login", isOn: Binding(get: { optedIn }, set: change))
+                .disabled(!optedIn && !canRegister)
+            Text(detail).foregroundStyle(.secondary)
+            if let failure { Text(failure).foregroundStyle(.red) }
+            if record == pendingRemoval {
+                Button("Retry Removal") { change(false) }
+            }
+            if status == .requiresApproval || (status == .enabled && !optedIn) {
+                Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
+            }
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
+        .onAppear { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refresh()
+        }
+    }
+
+    private func refresh() {
+        status = SMAppService.mainApp.status
+        record = Self.saved
+    }
+
+    private func change(_ enabled: Bool) {
+        refresh()
+        failure = nil
+        guard LocalTrial.workspace?.loginIdentity == fixture.loginIdentity else { return }
+        let service = SMAppService.mainApp
+        let defaults = UserDefaults.standard
+        defer { refresh() }
+        do {
+            if enabled {
+                guard canRegister, DeckSession.current(localTrial: true) == .trialConsole else {
+                    failure = "Cannot enable. Check console login and Login Items."
+                    return
+                }
+                // Record ownership without granting launch consent until confirmed.
+                defaults.set(pendingRemoval, forKey: Self.key)
+                do {
+                    try service.register()
+                    if service.status == .enabled || service.status == .requiresApproval {
+                        defaults.set(fixture.loginIdentity, forKey: Self.key)
+                    } else {
+                        failure = "macOS did not enable the login item."
+                        if LocalTrial.canRequestLoginRegistration(status: service.status) {
+                            defaults.removeObject(forKey: Self.key)
+                        }
+                    }
+                } catch {
+                    // A failed register call does not establish ownership of any item.
+                    defaults.removeObject(forKey: Self.key)
+                    failure = error.localizedDescription
+                }
+            } else {
+                guard optedIn || record == pendingRemoval else { return }
+                // Revoke before unregistering. Keep ownership for a retry on failure.
+                defaults.set(pendingRemoval, forKey: Self.key)
+                if service.status != .notRegistered { try service.unregister() }
+                defaults.removeObject(forKey: Self.key)
+            }
+        } catch {
+            failure = error.localizedDescription
+        }
+    }
 }

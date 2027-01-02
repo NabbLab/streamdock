@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import Foundation
 
 public enum KeyFaceRenderingError: LocalizedError {
@@ -19,7 +20,8 @@ public enum KeyFaceRenderer {
         for key: KeyConfiguration,
         baseDirectory: URL? = nil,
         size: Int = StreamDockProtocol.keyPixelSize,
-        isActive: Bool = false
+        isActive: Bool = false,
+        flashing: Bool = false
     ) throws -> Data {
         guard let bitmap = NSBitmapImageRep(
             bitmapDataPlanes: nil,
@@ -53,7 +55,7 @@ public enum KeyFaceRenderer {
         } else {
             drawGeneratedFace(key, in: bounds, isActive: isActive)
         }
-        if isActive { drawActiveIndicator(in: bounds) }
+        if isActive || flashing { drawIndicator(in: bounds, dotVisible: isActive, flashing: flashing) }
         context.flushGraphics()
         NSGraphicsContext.restoreGraphicsState()
 
@@ -63,16 +65,17 @@ public enum KeyFaceRenderer {
         return jpeg
     }
 
-    private static func drawActiveIndicator(in bounds: NSRect) {
+    private static func drawIndicator(in bounds: NSRect, dotVisible: Bool, flashing: Bool) {
         let ring = NSBezierPath(
             roundedRect: bounds.insetBy(dx: 3, dy: 3),
             xRadius: 7,
             yRadius: 7
         )
         NSColor.systemGreen.setStroke()
-        ring.lineWidth = 4
+        ring.lineWidth = flashing && dotVisible ? 6 : 4
         ring.stroke()
 
+        guard dotVisible else { return }
         let dot = NSBezierPath(ovalIn: NSRect(x: bounds.maxX - 14, y: bounds.maxY - 14, width: 8, height: 8))
         NSColor.systemGreen.setFill()
         dot.fill()
@@ -89,11 +92,12 @@ public enum KeyFaceRenderer {
         path.lineWidth = 1
         path.stroke()
 
-        let hasLabel = !key.label.isEmpty
-        if let symbol = symbolName(for: key.icon),
+        let lines = KeyLabelLayout.lines(for: key.label, width: bounds.width - 8)
+        let hasLabel = !lines.isEmpty
+        if let symbol = KeyIcon.symbol(for: key),
            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
-            let iconSize: CGFloat = hasLabel ? 28 : 34
-            let y: CGFloat = hasLabel ? 25 : 15
+            let iconSize: CGFloat = lines.count == 2 ? 24 : (hasLabel ? 28 : 34)
+            let y: CGFloat = lines.count == 2 ? 34 : (hasLabel ? 25 : 15)
             let iconRect = NSRect(
                 x: bounds.midX - iconSize / 2,
                 y: y,
@@ -101,48 +105,84 @@ public enum KeyFaceRenderer {
                 height: iconSize
             )
             let configured = image.withSymbolConfiguration(
-                .init(pointSize: iconSize, weight: .medium)
+                .init(pointSize: iconSize, weight: symbol == "minus" ? .light : .medium)
             ) ?? image
-            configured.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 0.96)
+            let scale = iconSize / max(1, max(configured.size.width, configured.size.height))
+            let fitted = iconRect.insetBy(
+                dx: (iconSize - configured.size.width * scale) / 2,
+                dy: (iconSize - configured.size.height * scale) / 2
+            )
+            configured.draw(in: fitted, from: .zero, operation: .sourceOver, fraction: 0.96)
         }
 
         if hasLabel {
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = .center
-            paragraph.lineBreakMode = .byTruncatingTail
-            let text = NSAttributedString(
-                string: key.label,
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+            for (index, line) in lines.enumerated() {
+                let text = NSAttributedString(string: line, attributes: [
+                    .font: KeyLabelLayout.font,
                     .foregroundColor: NSColor.white,
                     .paragraphStyle: paragraph,
-                ]
-            )
-            text.draw(in: NSRect(x: 4, y: 7, width: bounds.width - 8, height: 13))
+                ])
+                let y = 7 + 12 * (lines.count - index - 1)
+                text.draw(in: NSRect(x: 4, y: CGFloat(y), width: bounds.width - 8, height: 13))
+            }
         }
     }
+}
 
-    private static func symbolName(for icon: String?) -> String? {
-        switch icon {
-        case "brightness", "sun": "sun.max.fill"
-        case "bulb": "lightbulb.fill"
-        case "contrast": "circle.lefthalf.filled"
-        case "cycle": "arrow.triangle.2.circlepath"
-        case "dot": "circle.fill"
-        case "droplet": "drop.fill"
-        case "gear": "gearshape.fill"
-        case "lock": "lock.fill"
-        case "meter": "gauge.with.dots.needle.67percent"
-        case "minus": "minus"
-        case "monitor": "display"
-        case "moon": "moon.fill"
-        case "play": "play.fill"
-        case "plus": "plus"
-        case "power": "power"
-        case "refresh": "arrow.clockwise"
-        case .none: nil
-        default: "circle.fill"
+/// Break at the actual deck width even when the editor's tile is larger.
+@MainActor
+public enum KeyLabelLayout {
+    public static let fontSize: CGFloat = 10
+    static let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+
+    public static func lines(for label: String, width: CGFloat = CGFloat(StreamDockProtocol.keyPixelSize - 8)) -> [String] {
+        let text = label.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !text.isEmpty, width > 0 else { return [] }
+        let source = text as NSString
+        let attributes: [NSAttributedString.Key: Any] = [.font: font]
+        let typesetter = CTTypesetterCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
+        let firstCount = CTTypesetterSuggestLineBreak(typesetter, 0, Double(width))
+        guard firstCount > 0 else { return [] }
+        let first = source.substring(to: firstCount).trimmingCharacters(in: .whitespaces)
+        var start = firstCount
+        if start < source.length, source.character(at: start) == 32 { start += 1 }
+        guard start < source.length else { return [first] }
+
+        let secondCount = CTTypesetterSuggestClusterBreak(typesetter, start, Double(width))
+        let second = source.substring(with: NSRange(location: start, length: secondCount))
+        guard start + secondCount < source.length else { return [first, second] }
+
+        // Keep as much of the last line as fits, without splitting a grapheme.
+        var prefix = second.trimmingCharacters(in: .whitespaces)
+        while !prefix.isEmpty, ((prefix + "…") as NSString).size(withAttributes: attributes).width > width {
+            prefix.removeLast()
         }
+        return [first, prefix.trimmingCharacters(in: .whitespaces) + "…"]
+    }
+}
+
+public enum KeyIcon {
+    public static let symbols = [
+        "brightness": "sun.max.fill", "sun": "sun.max.fill",
+        "bulb": "lightbulb.fill", "fan": "fan.ceiling.fill", "contrast": "circle.lefthalf.filled",
+        "cycle": "arrow.triangle.2.circlepath", "dot": "circle.fill",
+        "droplet": "drop.fill", "gear": "gearshape.fill", "lock": "lock.fill",
+        "meter": "gauge.with.dots.needle.67percent", "minus": "minus",
+        "monitor": "display", "moon": "moon.fill", "play": "play.fill",
+        "plus": "plus", "power": "power", "refresh": "arrow.clockwise",
+        "shortcut": "square.stack.3d.up.fill", "questionmark.circle": "questionmark.circle",
+        "speaker.wave.2": "speaker.wave.2", "speaker.slash": "speaker.slash",
+    ]
+
+    public static func symbol(for key: KeyConfiguration) -> String? {
+        if let icon = key.icon, !icon.isEmpty { return symbols[icon] ?? symbols["dot"] }
+        return key.trigger.kind == .shortcut ? symbols["shortcut"] : nil
+    }
+
+    public static func editorSymbol(for key: KeyConfiguration) -> String? {
+        key.trigger == .native(.mute) ? symbols["speaker.slash"] : symbol(for: key)
     }
 }
 

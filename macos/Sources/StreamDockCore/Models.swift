@@ -163,6 +163,9 @@ public enum KeyTrigger: Equatable, Sendable {
     case caffeinate(CaffeinateAction)
     case switchPage(String)
     case sleepDeck
+    case native(NativeAction)
+    // Populated by the picker or a matching local binding.
+    case shortcut(UUID?)
 
     public enum Kind: String, Codable, CaseIterable, Identifiable, Sendable {
         case none
@@ -172,7 +175,7 @@ public enum KeyTrigger: Equatable, Sendable {
         case scriptFile
         case caffeinate
         case switchPage
-        case sleepDeck
+        case sleepDeck, native, shortcut
 
         public var id: Self { self }
 
@@ -186,6 +189,8 @@ public enum KeyTrigger: Equatable, Sendable {
             case .caffeinate: "Keep Mac Awake"
             case .switchPage: "Switch Page"
             case .sleepDeck: "Sleep Deck"
+            case .native: "System Volume Control"
+            case .shortcut: "Run Shortcut"
             }
         }
     }
@@ -199,12 +204,16 @@ public enum KeyTrigger: Equatable, Sendable {
         case .scriptFile: .scriptFile
         case .caffeinate: .caffeinate
         case .switchPage: .switchPage
+        case .native: .native
+        case .shortcut: .shortcut
         case .sleepDeck: .sleepDeck
         }
     }
 
     public static func blank(_ kind: Kind) -> KeyTrigger {
         switch kind {
+        case .native: .native(.mute)
+        case .shortcut: .shortcut(nil)
         case .none: .none
         case .launchApplication: .launchApplication(.init(name: ""))
         case .shellCommand: .shellCommand(.init())
@@ -219,13 +228,22 @@ public enum KeyTrigger: Equatable, Sendable {
 
 extension KeyTrigger: Codable {
     private enum CodingKeys: String, CodingKey {
-        case type, application, command, script, file, caffeinate, target
+        case type, native, application, command, script, file, caffeinate, target
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let kind = try values.decode(Kind.self, forKey: .type)
         switch kind {
+        case .native:
+            let raw = try values.decode(String.self, forKey: .native)
+            if raw == "light" || raw == "fan" {
+                self = .none
+            } else {
+                self = .native(try values.decode(NativeAction.self, forKey: .native))
+            }
+        case .shortcut:
+            self = .shortcut(nil)
         case .none:
             self = .none
         case .launchApplication:
@@ -249,7 +267,9 @@ extension KeyTrigger: Codable {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(kind, forKey: .type)
         switch self {
-        case .none, .sleepDeck:
+        case let .native(action):
+            try values.encode(action, forKey: .native)
+        case .none, .sleepDeck, .shortcut:
             break
         case let .launchApplication(value):
             try values.encode(value, forKey: .application)
@@ -274,7 +294,7 @@ public extension KeyTrigger {
         case let .inlineScript(action): action.options
         case let .scriptFile(action): action.options
         case let .caffeinate(action): action.options
-        case .none, .launchApplication, .switchPage, .sleepDeck: nil
+        case .none, .launchApplication, .switchPage, .sleepDeck, .native, .shortcut: nil
         }
     }
 }
@@ -288,7 +308,9 @@ public struct KeyConfiguration: Codable, Identifiable, Equatable, Sendable {
     public var color: String
     public var activeColor: String?
     public var level: Double?
+    public var allowWhenLocked: Bool
     public var trigger: KeyTrigger
+    var shortcutToken: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -299,7 +321,8 @@ public struct KeyConfiguration: Codable, Identifiable, Equatable, Sendable {
         color: String = "#2c3e50",
         activeColor: String? = nil,
         level: Double? = nil,
-        trigger: KeyTrigger = .none
+        trigger: KeyTrigger = .none,
+        allowWhenLocked: Bool = false
     ) {
         self.id = id
         self.position = position
@@ -310,11 +333,12 @@ public struct KeyConfiguration: Codable, Identifiable, Equatable, Sendable {
         self.activeColor = activeColor
         self.level = level
         self.trigger = trigger
+        self.allowWhenLocked = allowWhenLocked
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, position, label, icon, image, color, activeColor, level, trigger
-        case app, command, action
+        case id, position, label, icon, image, color, activeColor, level, trigger, allowWhenLocked
+        case app, command, action, shortcutToken
     }
 
     public init(from decoder: Decoder) throws {
@@ -334,8 +358,11 @@ public struct KeyConfiguration: Codable, Identifiable, Equatable, Sendable {
         activeColor = try values.decodeIfPresent(String.self, forKey: .activeColor)
         level = try values.decodeIfPresent(Double.self, forKey: .level)
 
+        allowWhenLocked = try values.decodeIfPresent(Bool.self, forKey: .allowWhenLocked) ?? false
         if let typed = try values.decodeIfPresent(KeyTrigger.self, forKey: .trigger) {
             trigger = typed
+            if typed.kind == .shortcut { shortcutToken = try? values.decode(UUID.self, forKey: .shortcutToken) }
+            if typed.kind == .shortcut || typed == .none { allowWhenLocked = false }
         } else if let command = try values.decodeIfPresent(String.self, forKey: .command) {
             trigger = .shellCommand(.init(source: command))
         } else if let app = try values.decodeIfPresent(String.self, forKey: .app) {
@@ -363,6 +390,8 @@ public struct KeyConfiguration: Codable, Identifiable, Equatable, Sendable {
         try values.encode(color, forKey: .color)
         try values.encodeIfPresent(activeColor, forKey: .activeColor)
         try values.encodeIfPresent(level, forKey: .level)
+        if allowWhenLocked && trigger.kind != .shortcut { try values.encode(true, forKey: .allowWhenLocked) }
+        if trigger.kind == .shortcut { try values.encodeIfPresent(shortcutToken, forKey: .shortcutToken) }
         if trigger != .none { try values.encode(trigger, forKey: .trigger) }
     }
 }
@@ -388,7 +417,78 @@ public struct DeckPage: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct DeckRGB: Equatable, Sendable {
+    public let red, green, blue: UInt8
+
+    public init(_ red: UInt8, _ green: UInt8, _ blue: UInt8) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+    }
+
+    public static let black = DeckRGB(0, 0, 0)
+}
+
+public enum DeckLighting: Codable, Equatable, Sendable {
+    case unchanged, deviceDefault, off, solid(DeckRGB)
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let value = try container.decode(String.self)
+        switch value {
+        case "unchanged": self = .unchanged
+        case "default": self = .deviceDefault
+        case "off": self = .off
+        default:
+            let digits = value.utf8.dropFirst()
+            guard value.first == "#", digits.count == 6,
+                  digits.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+                  let rgb = UInt32(value.dropFirst(), radix: 16) else {
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "Expected unchanged, default, off or #RRGGBB")
+            }
+            self = .solid(DeckRGB(UInt8(rgb >> 16), UInt8((rgb >> 8) & 255), UInt8(rgb & 255)))
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .unchanged: try container.encode("unchanged")
+        case .deviceDefault: try container.encode("default")
+        case .off: try container.encode("off")
+        case let .solid(rgb):
+            try container.encode(String(format: "#%02x%02x%02x", rgb.red, rgb.green, rgb.blue))
+        }
+    }
+}
+
 public struct DeckSettings: Codable, Equatable, Sendable {
+    public static let defaultLEDBrightness = 100
+    public var deviceModel = DeviceProfile.m18.id
+    public var profile: DeviceProfile? { DeviceProfile.supported.first { $0.id == deviceModel } }
+
+    public var ledBrightness: Int?
+    public var effectiveLEDBrightness: Int {
+        guard let ledBrightness, (0...100).contains(ledBrightness) else { return Self.defaultLEDBrightness }
+        return ledBrightness
+    }
+    private var rememberedSolidLighting: DeckLighting?
+    public var lighting: DeckLighting = .unchanged {
+        didSet {
+            if case .solid = lighting {
+                // The active mode already stores the color.
+                rememberedSolidLighting = nil
+            } else if case .solid = oldValue {
+                rememberedSolidLighting = oldValue
+            }
+        }
+    }
+
+    public mutating func selectSolidLighting() {
+        if case .solid = lighting { return }
+        lighting = rememberedSolidLighting ?? .solid(DeckRGB(32, 32, 32))
+    }
+    public var pressFlash: Bool
     public var brightness: Int
     public var keepaliveSeconds: Double
     public var clearOnExit: Bool
@@ -403,6 +503,7 @@ public struct DeckSettings: Codable, Equatable, Sendable {
     public var webServerPort: Int
 
     public init(
+        pressFlash: Bool = false,
         brightness: Int = 80,
         keepaliveSeconds: Double = 2,
         clearOnExit: Bool = true,
@@ -412,6 +513,7 @@ public struct DeckSettings: Codable, Equatable, Sendable {
         webServerEnabled: Bool = false,
         webServerPort: Int = 8420
     ) {
+        self.pressFlash = pressFlash
         self.brightness = brightness
         self.keepaliveSeconds = keepaliveSeconds
         self.clearOnExit = clearOnExit
@@ -423,6 +525,11 @@ public struct DeckSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case deviceModel = "device_model"
+        case ledBrightness = "led_brightness"
+        case rememberedSolidLighting = "last_solid_color"
+        case lighting
+        case pressFlash = "press_flash"
         case brightness
         case keepaliveSeconds = "keepalive_seconds"
         case clearOnExit = "clear_on_exit"
@@ -435,6 +542,22 @@ public struct DeckSettings: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        if values.contains(.deviceModel) { deviceModel = try values.decode(String.self, forKey: .deviceModel) }
+        // An unsupported optional lighting value must not discard a usable layout
+        // or turn on the LEDs. The lighting type itself still validates strictly.
+        if let percent = try? values.decode(Int.self, forKey: .ledBrightness), (0...100).contains(percent) {
+            ledBrightness = percent
+        }
+        lighting = (try? values.decode(DeckLighting.self, forKey: .lighting)) ?? .unchanged
+        switch lighting {
+        case .solid: break // The active color wins.
+        case .unchanged, .deviceDefault, .off:
+            if let remembered = try? values.decode(DeckLighting.self, forKey: .rememberedSolidLighting),
+               case .solid = remembered {
+                rememberedSolidLighting = remembered
+            }
+        }
+        pressFlash = try values.decodeIfPresent(Bool.self, forKey: .pressFlash) ?? false
         brightness = try values.decodeIfPresent(Int.self, forKey: .brightness) ?? 80
         keepaliveSeconds = try values.decodeIfPresent(Double.self, forKey: .keepaliveSeconds) ?? 2
         clearOnExit = try values.decodeIfPresent(Bool.self, forKey: .clearOnExit) ?? true
@@ -447,6 +570,39 @@ public struct DeckSettings: Codable, Equatable, Sendable {
 }
 
 public struct DeckConfiguration: Codable, Equatable, Sendable {
+    enum Navigation: String, CaseIterable { case prev, next, first }
+
+    func namedPageIndex(_ target: String) -> Int? {
+        guard Navigation(rawValue: target) == nil else { return nil }
+        return pages.firstIndex { $0.name.caseInsensitiveCompare(target) == .orderedSame }
+    }
+
+    public func renameError(pageID: UUID, to proposed: String) -> String? {
+        let name = proposed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return "Enter a page name." }
+        if Navigation.allCases.contains(where: { $0.rawValue.caseInsensitiveCompare(name) == .orderedSame }) {
+            return "Prev, Next and First are reserved for navigation."
+        }
+        if pages.contains(where: { $0.id != pageID && $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+            return "Another page already uses this name."
+        }
+        return nil
+    }
+
+    public mutating func renamePage(id: UUID, to proposed: String) {
+        guard let index = pages.firstIndex(where: { $0.id == id }),
+              renameError(pageID: id, to: proposed) == nil else { return }
+        let name = proposed.trimmingCharacters(in: .whitespacesAndNewlines)
+        for page in pages.indices {
+            for key in pages[page].keys.indices {
+                guard case let .switchPage(target) = pages[page].keys[key].trigger,
+                      namedPageIndex(target) == index else { continue }
+                pages[page].keys[key].trigger = .switchPage(name)
+            }
+        }
+        pages[index].name = name
+    }
+
     public static let currentVersion = 2
 
     public var version: Int

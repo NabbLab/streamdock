@@ -2,48 +2,57 @@
 
 # StreamDock
 
-**A native macOS editor and runtime for MiraBox / Ajazz / HOTSPOTEK
-"Stream Dock" macropads — no vendor software required.**
+**An experimental macOS editor and runtime for compatible Stream Dock macropads.**
 
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black?logo=apple)
 ![SwiftUI](https://img.shields.io/badge/SwiftUI-native-orange?logo=swift)
-![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776ab?logo=python&logoColor=white)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?logo=python&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green)
-
-<img src="docs/streamdock-app.png" alt="The StreamDock editor: deck grid, page list, and key inspector" width="880">
 
 </div>
 
-StreamDock talks directly to the Elgato-Stream-Deck-style macropad that
-enumerates over USB as **`HOTSPOTEKUSB HID DEMO`** (`0x5548:0x1000`, sold as
-VSD Inside M18 and relatives), using a community-reverse-engineered wire
-protocol. A SwiftUI app is the primary editor and runtime; a userspace
-**Python driver + CLI** covers diagnostics and headless use. Built and
-verified on macOS (Apple Silicon).
+StreamDock communicates directly with supported hardware using a
+community-reverse-engineered wire protocol. **VSD Inside M18** is the only
+hardware model tested; a shared USB ID or brand name does not establish
+compatibility. A SwiftUI app is the primary editor and runtime; a userspace
+**Python driver + CLI** covers a subset of diagnostics and headless use.
+Development validation is on macOS (Apple Silicon). There is no supported
+install or distribution release yet.
+
+The ordinary editor starts offline and does not register at login. The separate [Debug hardware trial](docs/m18-phase-2.md#launch-at-login-and-rollback) has an opt-in **Launch at Login** setting; it is not a distribution feature.
 
 ## Highlights
 
+- **Device profiles** — choose a **Device Model** in the native editor. The VSD
+  Inside M18 is the only listed and hardware-tested model. The selected model
+  defines the controls and lighting options; automatic model detection is not
+  implemented. See [manual device profiles](docs/m18-phase-2.md#manual-device-profiles-in-swift).
 - **Native editor** — 3×5 deck grid with drag-and-drop, named pages, and a
   key inspector: icons, colors, images, meter levels, live device preview.
-- **Typed actions** — open apps, run shell commands, inline
-  Python/Bash/Zsh/AppleScript with syntax highlighting and language
-  detection, script files, page switches, deck sleep. Test-run any action
-  and capture its output without touching the device.
+- **Deck actions** — change pages, sleep or wake the deck, and control supported system audio. Apple Shortcuts require an explicit local assignment and a separate opt-in for each connection. The ordinary editor does not run arbitrary commands or provide an action test runner.
 - **Hardware paging** — the three buttons under the screen page
-  previous / home / next out of the box.
-- **Macros (key references)** — any key's script can press other keys and
-  switch pages through a local control socket, `streamdock` helper CLI, and
-  Python bridge, with loop protection.
-- **Secrets** — AES-GCM-encrypted environment store backed by the login
-  Keychain; commands reference `$TOKEN`, configs stay clean.
-- **Runtime** — menu-bar app, launch-at-login, keep-alive, auto reconnect,
-  idle screen-off, config hot-reload.
-- **Phone controls** — optional local-network web server with a responsive button
-  grid and page switching; no editor, configuration, or secrets are exposed.
+  previous / first / next out of the box. Select **Left**, **Center** or **Right**
+  below the native grid to override a button per page. **No Action** disables
+  paging for that button. **Restore Default** removes the override.
+- **M18 device lighting** — choose **Device Default** to restore the built-in effect,
+  **Off**, or **Solid** with the RGB picker. Save applies the setting across pages.
+  Returning to Solid restores its last color, even after saving another mode.
+  For Solid or Device Default, **LED brightness** sets 0–100% separately from
+  the LCD. It starts at the saved value or 100% if no value is saved.
+  An unconfigured layout leaves the LEDs alone until a mode is saved.
 
-## Quick start: build the native macOS app
+Legacy Debug mode retains the scripting, Keychain-backed variables, local control socket, and optional LAN interface inherited from upstream. These are not available in an ordinary launch.
 
-The SwiftUI app is the primary way to use StreamDock. It requires macOS 14 or
+## Developer build
+
+Resuming development? Start with the [contributor status](docs/current-state.md)
+for compatibility, validation scope, and planned work.
+
+This checkout is an experimental derivative of [Steve Murr’s StreamDock](https://github.com/stevemurr/streamdock).
+No distribution build is available. See the [release process](docs/releases.md)
+for CI, packaging, and the gates for a public release.
+
+The SwiftUI app requires macOS 14 or
 newer and the full Xcode application; the Python environment and `hidapi` are
 not required for the native app.
 
@@ -53,27 +62,27 @@ From a clone of this repository, open the project:
 open macos/StreamDock.xcodeproj
 ```
 
-In Xcode, select the **StreamDock** scheme and **My Mac**, then press **Run**
-(`Cmd-R`). The app provides the deck editor, typed actions, app and script
-pickers, captured command output, menu-bar runtime, launch-at-login, and a
-native IOHID driver.
+In Xcode, build the **StreamDock** scheme for **My Mac**. An ordinary launch
+opens an offline editor. To use the selected deck, save the layout and choose
+**Connect** in a confirmed unlocked session. Missing lock information blocks
+that default. **Connect with locked controls…** separately allows anyone at the
+deck to navigate, sleep or wake the deck and adjust volume or mute even while
+locked. It requires a confirmed local console login and expires on disconnect.
+**Connect with locked controls and Shortcuts…** additionally lets anyone at
+the dock run locally assigned Apple Shortcuts while locked. Shortcuts can
+run scripts, launch apps, access the network and change after selection.
+See the [native guide](macos/README.md) for manual refresh and consent.
+Ordinary mode has no legacy import or direct command execution.
+The [M18 trial](docs/m18-phase-2.md) is a separate, workspace-only workflow.
+Do not install an ad-hoc candidate over a working copy.
 
-To build a Release app and install it in `/Applications` from the command line:
+To build and verify a Release candidate without installing it:
 
 ```bash
-xcodebuild \
-  -project macos/StreamDock.xcodeproj \
-  -scheme StreamDock \
-  -configuration Release \
-  -derivedDataPath .build/xcode \
-  build
-
-ditto .build/xcode/Build/Products/Release/StreamDock.app \
-  /Applications/StreamDock.app
-open /Applications/StreamDock.app
+bash scripts/package-macos-candidate.sh .build/my-macos-candidate
 ```
 
-On first launch, StreamDock imports the first existing YAML or legacy TOML
+When Debug-only legacy live mode is explicitly enabled, StreamDock imports the first existing YAML or legacy TOML
 configuration it finds under `~/.config/streamdock/`. It then stores the native
 configuration at `~/Library/Application Support/StreamDock/config.yaml`.
 
@@ -87,10 +96,6 @@ tablet, or browser on the same local network. In the macOS app, open
 **Settings → Phone Controls**, enable **Serve button interface on local
 network**, choose a port, and save the configuration. Then open the displayed
 **Phone URL** on the other device.
-
-<div align="center">
-<img src="docs/streamdock-web-access.png" alt="StreamDock Settings showing the local-network Phone Controls web server" width="720">
-</div>
 
 The page mirrors the 15 deck buttons and page tabs, but does not expose the
 editor, configuration, or secrets. Web presses can run the same actions as the
@@ -393,7 +398,9 @@ Every command is `CRT\x00\x00` (`43 52 54 00 00`) + verb + payload, padded to 10
 |---|---|---|
 | `MOD` | `4d 4f 44 00 00 <0x30+mode>` | mode (1=keyboard, 2=calc, 3=software) |
 | `DIS` | `44 49 53 00 00` | wake / display on |
-| `LIG` | `4c 49 47 00 00 <0..100>` | brightness percent |
+| `LIG` | `4c 49 47 00 00 <0..100>` | LCD brightness percent |
+| `LBLIG` | `4c 42 4c 49 47 <0..100>` | optional M18 RGB LED brightness (native) |
+| `SETLB` | `53 45 54 4c 42` + 24 RGB triplets | M18 lighting (native, uniform color) |
 | `CLE` | `43 4c 45 00 00 00 <target>` | clear (`0xff`=all, or a slot id) |
 | `BAT` | `42 41 54 <len:u32 BE> <slot>` | begin image; stream JPEG in 1024-byte reports |
 | `STP` | `53 54 50 00 00` | flush / commit pending image |

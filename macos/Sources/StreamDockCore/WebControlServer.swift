@@ -54,7 +54,12 @@ public struct WebDeckState: Codable, Equatable, Sendable {
     public var activePage: String
     public var pages: [WebDeckPage]
 
-    public init(activePage: String, pages: [WebDeckPage]) {
+    public let positions: [Int]
+    public let columns: Int
+
+    public init(activePage: String, pages: [WebDeckPage], profile: DeviceProfile? = .m18) {
+        positions = profile.map { Array($0.displayPositions) } ?? []
+        columns = profile?.columns ?? 1
         self.activePage = activePage
         self.pages = pages
     }
@@ -300,8 +305,9 @@ public final class WebControlServer: @unchecked Sendable {
             guard acceptsJSON(request), hasSameOrigin(request) else {
                 return .text(403, "Forbidden", "Same-origin JSON requests only")
             }
+            let state: WebDeckState = awaitValue { await stateProvider() }
             guard let payload = try? JSONDecoder().decode(WebPressPayload.self, from: request.body),
-                  (0..<18).contains(payload.position) else {
+                  state.positions.contains(payload.position) else {
                 return .text(400, "Bad Request", "Invalid key position")
             }
             let result: ControlResponse = awaitValue {
@@ -474,7 +480,7 @@ private let interfaceHTML = #"""
     nav::-webkit-scrollbar { display: none; }
     .page { flex: 0 0 auto; border: 1px solid #343b46; border-radius: 999px; padding: 9px 15px; color: #b9c0cb; background: #1b2028; font: inherit; font-weight: 600; }
     .page.active { color: white; background: #3478f6; border-color: #3478f6; }
-    .deck { display: grid; grid-template-columns: repeat(5, minmax(48px, 1fr)); gap: clamp(7px, 2vw, 14px); padding: clamp(10px, 3vw, 22px); border-radius: 25px; background: #090b0e; box-shadow: 0 18px 60px #0008; }
+    .deck { display: grid; gap: clamp(7px, 2vw, 14px); padding: clamp(10px, 3vw, 22px); border-radius: 25px; background: #090b0e; box-shadow: 0 18px 60px #0008; }
     .key { position: relative; aspect-ratio: 1; min-width: 0; border: 0; border-radius: clamp(10px, 2.6vw, 17px); color: white; padding: 8px 4px; overflow: hidden; box-shadow: inset 0 1px #ffffff28, 0 5px 12px #0008; font: inherit; touch-action: manipulation; transition: transform .08s ease, filter .08s ease; }
     .key:active:not(:disabled) { transform: scale(.93); filter: brightness(1.18); }
     .key:disabled { opacity: .18; box-shadow: inset 0 0 0 1px #ffffff18; }
@@ -531,7 +537,8 @@ private let interfaceHTML = #"""
     deck.replaceChildren();
     const page = current.pages.find(item => item.name === current.activePage) || current.pages[0];
     const byPosition = new Map((page?.keys || []).map(key => [key.position, key]));
-    for (let position = 0; position < 15; position++) {
+    deck.style.gridTemplateColumns = `repeat(${current.columns}, minmax(48px, 1fr))`;
+    for (const position of current.positions) {
       const key = byPosition.get(position);
       const button = document.createElement('button');
       button.className = 'key' + (key?.isActive ? ' active' : '');

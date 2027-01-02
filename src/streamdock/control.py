@@ -16,17 +16,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import tomllib as _toml
 import yaml
 from PIL import Image
 
 from ._color import parse_color
 from .device import KEY_PX, PID, VID, DeviceNotFound, StreamDock
 from .render import render_key
-
-try:
-    import tomllib as _toml
-except ModuleNotFoundError:      # Python < 3.11
-    import tomli as _toml
 
 
 @dataclass

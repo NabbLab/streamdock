@@ -179,11 +179,16 @@ public final class ActionExecutor: @unchecked Sendable {
     public func execute(
         _ trigger: KeyTrigger,
         keyID: UUID = UUID(),
-        context: KeyExecutionContext? = nil
+        context: KeyExecutionContext? = nil,
+        authorized: @escaping @Sendable () -> Bool = { true }
     ) async throws -> ExecutionResult {
         if case let .launchApplication(reference) = trigger {
-            return try await MainActor.run { try self.launchApplication(reference) }
+            return try await MainActor.run {
+                guard authorized() else { throw CancellationError() }
+                return try self.launchApplication(reference, authorized: authorized)
+            }
         }
+        let invocation = Invocation(authorized: authorized)
         _ = lock.withLock { pendingStarts.insert(keyID) }
         defer {
             lock.withLock {
@@ -192,7 +197,8 @@ public final class ActionExecutor: @unchecked Sendable {
             }
         }
         return try await Task.detached(priority: .userInitiated) {
-            try self.executeBlocking(trigger, keyID: keyID, context: context)
+            guard authorized() else { throw CancellationError() }
+            return try self.executeBlocking(trigger, invocation: invocation, keyID: keyID, context: context)
         }.value
     }
 
@@ -233,6 +239,7 @@ public final class ActionExecutor: @unchecked Sendable {
 
     public static func captureLoginEnvironment(shellPath: String) -> [String: String] {
         let process = Process()
+        process.environment = childEnvironment(ProcessInfo.processInfo.environment)
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: shellPath)
         process.arguments = ["-l", "-c", "printf '\\0'; /usr/bin/env -0"]
@@ -262,13 +269,18 @@ public final class ActionExecutor: @unchecked Sendable {
         loginShellPath.hasSuffix("bash") ? .bash : .zsh
     }
 
+    private struct Invocation: Sendable {
+        let authorized: @Sendable () -> Bool
+    }
+
     private func executeBlocking(
         _ trigger: KeyTrigger,
+        invocation: Invocation,
         keyID: UUID,
         context: KeyExecutionContext?
     ) throws -> ExecutionResult {
         switch trigger {
-        case .none, .sleepDeck, .switchPage:
+        case .native, .shortcut, .none, .sleepDeck, .switchPage:
             throw ActionExecutionError.noAction
         case .launchApplication:
             preconditionFailure("Application launches are dispatched on the main actor")
@@ -289,6 +301,7 @@ public final class ActionExecutor: @unchecked Sendable {
                 try action.source.write(to: file, atomically: true, encoding: .utf8)
                 defer { try? FileManager.default.removeItem(at: file) }
                 return try runScript(
+                    invocation: invocation,
                     file: file,
                     language: language,
                     arguments: [],
@@ -300,6 +313,7 @@ public final class ActionExecutor: @unchecked Sendable {
             }
             let shell = language == .bash ? "/bin/bash" : "/bin/zsh"
             return try runProcess(
+                invocation: invocation,
                 executable: shell,
                 arguments: ["-l", "-c", action.source],
                 options: action.options,
@@ -322,6 +336,7 @@ public final class ActionExecutor: @unchecked Sendable {
             try action.source.write(to: file, atomically: true, encoding: .utf8)
             defer { try? FileManager.default.removeItem(at: file) }
             return try runScript(
+                invocation: invocation,
                 file: file,
                 language: language,
                 arguments: [],
@@ -343,6 +358,7 @@ public final class ActionExecutor: @unchecked Sendable {
                 loginShell: loginShellLanguage
             )
             return try runScript(
+                invocation: invocation,
                 file: file,
                 language: language,
                 arguments: action.arguments,
@@ -359,6 +375,7 @@ public final class ActionExecutor: @unchecked Sendable {
             let pidFile = managedProcessDirectory
                 .appendingPathComponent("caffeinate-\(keyID.uuidString).pid")
             return try runProcess(
+                invocation: invocation,
                 executable: "/usr/bin/caffeinate",
                 arguments: arguments,
                 options: action.options,
@@ -379,6 +396,7 @@ public final class ActionExecutor: @unchecked Sendable {
     }
 
     private func runScript(
+        invocation: Invocation,
         file: URL,
         language: ScriptLanguage,
         arguments: [String],
@@ -395,6 +413,7 @@ public final class ActionExecutor: @unchecked Sendable {
         case .zsh, .automatic: command = "zsh"
         }
         return try runProcess(
+            invocation: invocation,
             executable: "/usr/bin/env",
             arguments: [command, file.path] + arguments,
             options: options,
@@ -405,7 +424,7 @@ public final class ActionExecutor: @unchecked Sendable {
     }
 
     @MainActor
-    private func launchApplication(_ reference: ApplicationReference) throws -> ExecutionResult {
+    private func launchApplication(_ reference: ApplicationReference, authorized: @Sendable () -> Bool) throws -> ExecutionResult {
         let started = Date()
         let workspace = NSWorkspace.shared
         let url: URL?
@@ -417,6 +436,7 @@ public final class ActionExecutor: @unchecked Sendable {
             url = Self.findApplication(named: reference.name)
         }
         guard let url else { throw ActionExecutionError.missingApplication(reference.name) }
+        guard authorized() else { throw CancellationError() }
         guard workspace.open(url) else { throw ActionExecutionError.launchFailed(reference.name) }
         return ExecutionResult(
             startedAt: started,
@@ -442,6 +462,7 @@ public final class ActionExecutor: @unchecked Sendable {
     }
 
     private func runProcess(
+        invocation: Invocation,
         executable: String,
         arguments: [String],
         options: ExecutionOptions,
@@ -487,7 +508,7 @@ public final class ActionExecutor: @unchecked Sendable {
                 .map { "\(pythonModuleDirectory):\($0)" } ?? pythonModuleDirectory
         }
         environment.merge(options.environment) { _, actionValue in actionValue }
-        process.environment = environment
+        process.environment = childEnvironment(environment)
         process.standardOutput = stdout
         process.standardError = stderr
         stdout.fileHandleForReading.readabilityHandler = { handle in
@@ -503,17 +524,20 @@ public final class ActionExecutor: @unchecked Sendable {
             lock.unlock()
             throw ActionExecutionError.alreadyRunning
         }
+        guard invocation.authorized() else {
+            lock.unlock()
+            stdout.fileHandleForReading.readabilityHandler = nil
+            stderr.fileHandleForReading.readabilityHandler = nil
+            throw CancellationError()
+        }
         running[keyID] = box
         pendingStarts.remove(keyID)
         let shouldCancel = pendingCancellation.remove(keyID) != nil
         lock.unlock()
         defer {
             lock.lock()
-            running[keyID] = nil
+            if running[keyID] === box { running[keyID] = nil }
             lock.unlock()
-            if let managedPIDFile {
-                Self.removePIDFile(managedPIDFile, matching: process.processIdentifier)
-            }
         }
 
         let started = Date()
@@ -521,6 +545,11 @@ public final class ActionExecutor: @unchecked Sendable {
             try process.run()
         } catch {
             throw ActionExecutionError.launchFailed(error.localizedDescription)
+        }
+        defer {
+            if let managedPIDFile {
+                Self.removePIDFile(managedPIDFile, matching: process.processIdentifier)
+            }
         }
         if let managedPIDFile {
             try? FileManager.default.createDirectory(
@@ -564,6 +593,7 @@ public final class ActionExecutor: @unchecked Sendable {
 
     private static func commandLine(for pid: Int32) -> String {
         let process = Process()
+        process.environment = childEnvironment(ProcessInfo.processInfo.environment)
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
         process.arguments = ["-p", String(pid), "-o", "command="]

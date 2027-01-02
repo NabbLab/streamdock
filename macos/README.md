@@ -4,6 +4,8 @@ The native macOS 14+ application is the primary StreamDock editor and runtime.
 It is a SwiftUI application with a reusable `StreamDockCore` package containing
 configuration migration, action execution, key rendering, and the IOHID driver.
 
+The [workspace-local trial](../docs/m18-phase-2.md#launch-at-login-and-rollback) offers **Launch at Login** in the menu bar, off by default. Closing the editor keeps physical keys active even while locked. Use **Open Editor** to return or **Quit** to stop. When enabled on macOS 15+, Finder may also launch in the background. Turn login off before removing the trial.
+
 ## Open and run
 
 1. Install the full Xcode application.
@@ -15,7 +17,46 @@ Arbitrary user-authored Python and shell execution, user-selected scripts, and
 direct HID access are core product features and are not compatible with a normal
 Mac App Store sandbox.
 
-The app imports the first existing configuration it finds under
+Ordinary launch opens an offline editor. Save writes the layout to
+`~/Library/Application Support/NabbLab StreamDock/editor.yaml`. It never imports legacy layouts. Release builds use a separate bundle identifier (`com.nabblab.StreamDock`) and reject developer mode overrides. Use a separate bundle location from any upstream install.
+Select a supported model, save any changes and choose **Connect**. The device uses
+the last saved layout. **Connect** requires affirmative unlock at connection and
+on each physical press. The undocumented lock field can be absent. Missing
+information never establishes unlock.
+
+**Connect with locked controls…** asks for consent for one connection and
+shows a warning while enabled. Anyone at the deck can navigate pages, sleep or
+wake the deck and adjust volume or mute, including while locked or when lock
+information is unavailable. All connection policies require affirmative Boolean console
+and login fields. The runtime polls access and checks at receipt and dispatch.
+Disconnect, removal, model changes, Mac sleep, quit or loss of required session
+evidence end access. Reconnect explicitly and confirm again for locked use.
+Consent is never saved.
+
+Neither option runs Shortcuts. To assign one, choose **Run Shortcut** in
+the inspector, click **Refresh Shortcuts** in a confirmed local console login,
+select a unique entry and save. Refresh manually after each launch. Missing
+or ambiguous entries are unavailable. Save keeps an opaque token in YAML
+and the selected UUID in local UserDefaults, scoped to the layout and key.
+Copied YAML alone cannot bind a Shortcut. On another Mac select it locally.
+
+**Connect with locked controls and Shortcuts…** adds physical Shortcut
+execution to locked controls for this connection only. Anyone at the dock
+can run assigned Shortcuts even while locked or when lock status is unknown.
+Shortcuts can run scripts, launch apps, access the network and change after
+selection. Review them before consenting. Disconnect prevents new launches
+but cannot undo work already started.
+
+Refresh only lists entries. The physical handler checks the saved selection
+against the current catalog and rechecks connection and console access
+immediately before launching `/usr/bin/shortcuts run <UUID>`. Busy presses
+are dropped. There is no inspector run, direct command execution, login
+registration, secrets, shell setup, control socket or phone server.
+This is experimental and has not been validated on hardware for this workflow.
+
+Only explicitly enabled legacy live mode in a confirmed unlocked session
+uses the following import path; it is not a supported first-run workflow.
+In that mode, the app imports the first existing configuration it finds under
 `~/.config/streamdock/`, then writes its versioned native configuration to:
 
 ```text
@@ -27,10 +68,10 @@ The app imports the first existing configuration it finds under
 The three screenless buttons under the screen (key ids `0x25`/`0x30`/`0x31`,
 positions 15/16/17) are bound to paging by default: **left = previous page,
 middle = first page, right = next page**. A key configured at one of those
-positions in the YAML overrides the built-in binding; the editor grid only
-shows the 15 LCD keys.
+positions overrides the built-in binding. In the M18 profile, the editor shows
+the LCD grid and a separate row for the screenless controls.
 
-## Phone controls
+## Phone controls (legacy live mode)
 
 Open **Settings → Phone Controls**, enable the local web server, choose a port,
 and save the configuration. Open the displayed URL from a phone on
@@ -41,7 +82,7 @@ The server is disabled by default. It listens on the Mac's local network
 interfaces when enabled, and a web press has the same power as a physical key,
 including launching configured commands. Only enable it on a network you trust.
 
-## Environment secrets
+## Environment secrets (legacy live mode)
 
 Keys, commands, and scripts frequently need tokens (`HA_TOKEN`, `OPENAI_API_KEY`,
 …). Open **Secrets** from the editor toolbar (the key icon) or the menu-bar
@@ -68,3 +109,14 @@ swift run StreamDockCoreChecks
 
 The XCTest suite under `Tests/` is available when the project is built with a
 full Xcode installation.
+
+The editor keeps the device picker beside the page title and uses a compact lighting section so the M18 brightness slider fits at the default window size. Smaller windows can still scroll.
+
+### M18 development candidate
+
+See the [M18 developer notes](../docs/m18-phase-2.md) for the profile contract,
+isolated test modes, and hardware validation limits.
+
+System Volume Control supports `mute`, `volumeUp` and `volumeDown`. Mute uses default-output readback. In legacy live mode only, these native actions support per-key locked opt-in, off by default. Legacy native `light` and `fan` decode to No Action.
+
+In legacy live mode, Run Shortcut requires a confirmed unlocked session and a physical press. Use Refresh Shortcuts in the inspector, select a unique name and save. Save keeps the UUID in local UserDefaults and only an opaque token in YAML. Refresh after restarting to enable saved selections. Other Macs require local selection. Duplicate names are unavailable until renamed and refreshed.

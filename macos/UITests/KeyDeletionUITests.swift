@@ -4,6 +4,24 @@ import XCTest
 /// the Delete Key button in the inspector.
 @MainActor
 final class KeyDeletionUITests: StreamDockUITestCase {
+    func testDiscardRestoresMostRecentSave() {
+        let window = app.windows.firstMatch
+        let discard = window.buttons["Discard Changes"]
+        XCTAssertTrue(discard.waitForExistence(timeout: 3))
+        XCTAssertFalse(discard.isEnabled)
+        slot(0).click()
+        window.buttons["inspector-delete-key"].click()
+        saveButton.click()
+        slot(1).click()
+        window.buttons["inspector-delete-key"].click()
+        XCTAssertTrue(window.staticTexts["Unsaved changes"].exists)
+        discard.click()
+        expectLabel("Unassigned key 1", onSlot: 0)
+        expectLabel("Music", onSlot: 1)
+        XCTAssertFalse(saveButton.isEnabled)
+        XCTAssertFalse(discard.isEnabled)
+    }
+
     func testHoverRevealsDeleteButtonThatDeletesKey() throws {
         slot(0).hover()
         let deleteButton = app.windows.firstMatch.buttons["delete-key-0"]

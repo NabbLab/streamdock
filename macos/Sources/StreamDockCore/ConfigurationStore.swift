@@ -30,6 +30,17 @@ public struct ConfigurationStore: Sendable {
         applicationSupportURL.appendingPathComponent("config.yaml")
     }
 
+    public static var editorURL: URL {
+        applicationSupportURL.deletingLastPathComponent()
+            .appendingPathComponent("NabbLab StreamDock", isDirectory: true)
+            .appendingPathComponent("editor.yaml")
+    }
+
+    public func loadEditor(from url: URL) throws -> DeckConfiguration {
+        do { return try load(from: url) }
+        catch CocoaError.fileReadNoSuchFile { return .init() }
+    }
+
     public static var legacyConfigurationURLs: [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return [
@@ -135,6 +146,7 @@ private enum LegacyTOMLDecoder {
             let value = parseScalar(split.value)
             if section == .settings {
                 switch split.key {
+                case "device_model": settings.deviceModel = value as? String ?? ""
                 case "brightness": settings.brightness = value as? Int ?? settings.brightness
                 case "keepalive_seconds": settings.keepaliveSeconds = numeric(value) ?? settings.keepaliveSeconds
                 case "clear_on_exit": settings.clearOnExit = value as? Bool ?? settings.clearOnExit

@@ -3,6 +3,33 @@ import XCTest
 @testable import StreamDockCore
 
 final class ActionExecutorTests: XCTestCase {
+    func testRevokedAuthorizationPreventsProcessStart() async throws {
+        final class Authorization: @unchecked Sendable {
+            private let lock = NSLock()
+            private var checks = 0
+            var count: Int { lock.withLock { checks } }
+
+            func check() -> Bool {
+                lock.withLock {
+                    checks += 1
+                    return checks == 1
+                }
+            }
+        }
+
+        let authorization = Authorization()
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let executor = ActionExecutor(loginShellPath: "/bin/bash", baseEnvironment: ["MARKER": marker.path])
+        let action = KeyTrigger.shellCommand(.init(source: #"printf started > "$MARKER""#, shell: .bash))
+        do {
+            _ = try await executor.execute(action, authorized: { authorization.check() })
+            XCTFail("Expected cancellation before launch")
+        } catch is CancellationError {}
+        XCTAssertEqual(authorization.count, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     func testLegacyLongRunningActionStillRejectsConcurrentPress() async throws {
         let executor = ActionExecutor(baseEnvironment: ProcessInfo.processInfo.environment)
         let keyID = UUID()

@@ -1,0 +1,17 @@
+# StreamDock contributor status
+
+Start with [README](../README.md) and the [native architecture and build guide](../macos/README.md). Inspect the branch, working tree and recent Git history before continuing existing work; use a separate worktree for concurrent changes.
+
+## Device support
+
+- **VSD Inside M18** is the only listed and hardware-tested model. The editor saves **Device Model** with the layout. Legacy layouts default to M18; unknown saved model IDs are preserved but do not enable hardware access. **Connected** confirms initialization through the selected profile, not automatic model identification.
+- A built-in Swift profile controls LCD geometry, input mapping, screenless controls and optional lighting. Shared actions and page editing stay independent of the hardware model. The [M18 developer notes](m18-phase-2.md#adding-a-verified-profile) describe how to add a verified profile. Python tooling has a separate, smaller feature set.
+- A synthetic LCD-only profile tests different geometry and unsupported features. That is architecture coverage, not evidence of compatibility with another physical model. The device-profile refactor has been connection-smoke-tested on the M18; full physical regression, including sleep/wake, is separate.
+
+## Planned work
+
+- Extend verification on the M18 before broadening compatibility claims. New profiles require documented wire behavior, automated coverage and physical validation.
+- Explore [read-only model suggestions](m18-phase-2.md#read-only-discovery-plan). Keep manual selection and require confirmation for ambiguous matches. Automatic model detection is not implemented.
+- On one M18, built-in page navigation and a locally assigned notification-only Shortcut worked both unlocked and with the Mac awake at the lock screen. The Shortcut used manual catalog refresh and the separate per-connection opt-in. Display-off, system sleep, and a clean-account install are not covered by that check. Ordinary mode excludes legacy imports and direct commands. See the [release process](releases.md) for the remaining gates.
+
+Keep this note about contributor-relevant behavior, verification and roadmap. Do not include live trial paths or recovery state, private coordination, personal layouts, credentials, or raw operational evidence.

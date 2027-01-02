@@ -1,0 +1,6 @@
+# Working on StreamDock
+
+1. Read [contributor status](docs/current-state.md), then inspect the active worktree, branch, diff and recent commits. Use [README](README.md) for setup and the [native README](macos/README.md) for architecture and verification. Read the [M18 developer notes](docs/m18-phase-2.md) or [release process](docs/releases.md) before touching those paths.
+2. Confirm what is complete, what is unverified and which worktree owns the work. Resume at the first outstanding check rather than redoing validated work. Use a separate branch/worktree for concurrent changes and avoid modifying another session's checkout or live runtime.
+3. Update contributor docs alongside changes in behavior, architecture, or compatibility. Keep live trial paths, operator checkpoints and unpublished coordination in separately approved private storage. Authorized operators can use `git config --local --get streamdock.operationsHandoff` to locate a configured private handoff. Never track credentials or real layouts.
+4. Use offline or fake-driver tests by default. Live HID handoffs, real actions, startup or permission changes, GitHub publication and upstream contact have separate approval gates. Do not infer new authority from an older handoff.
