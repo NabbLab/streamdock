@@ -3,6 +3,8 @@ import Combine
 import StreamDockCore
 import SwiftUI
 
+enum SettingsPane { case deck, startup }
+
 struct ActiveActionStatus: Identifiable, Equatable {
     let id: UUID
     let label: String
@@ -27,6 +29,7 @@ final class AppModel: ObservableObject {
     @Published var configuration: DeckConfiguration
     @Published var selectedPageID: UUID?
     @Published var selectedPosition: Int?
+    @Published var settingsPane: SettingsPane = .deck
     // Keep resolved Shortcut IDs, which are absent from the serialized layout.
     @Published private var savedConfiguration = DeckConfiguration()
     var profile: DeviceProfile? { configuration.settings.profile }
@@ -61,6 +64,8 @@ final class AppModel: ObservableObject {
     let isLive: Bool
     let isLocalTrial: Bool
     let isBackgroundTrial: Bool
+    private(set) var isBackgroundLogin = false
+    private var loginConnectionActive = false
     var trialReady: Bool { isLocalTrial && !isHardwareDiagnostic }
     private lazy var secretsStore = SecretsStore()
     private var controlServer: ControlServer?
@@ -106,8 +111,17 @@ final class AppModel: ObservableObject {
             selectedPageID = configuration.pages.first?.id
             deviceStatus = editorLoadFailed ? "Offline · layout unreadable" : "Offline"
             runtime.onStatusChange = { [weak self] status in self?.deviceStatus = status }
-            runtime.onEditorAccessLost = { [weak self] in self?.connectionPolicy = nil }
+            runtime.onEditorAccessLost = { [weak self] in
+                self?.connectionPolicy = nil
+                self?.loginConnectionActive = false
+            }
             observeTermination()
+            if #available(macOS 15, *),
+               let policy = EditorLogin.startupPolicy(environment: environment, hasSavedLayout: canEnableLogin) {
+                isBackgroundLogin = true
+                loginConnectionActive = true
+                toggleConnection(policy: policy)
+            }
             return
         }
         if isShortcutPreview || mode == .blocked || mode == .preview {
@@ -387,9 +401,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var canEnableLogin: Bool {
+        isEditor && !editorLoadFailed && savedConfiguration.settings.profile != nil && !isDirty
+            && (try? configurationURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    }
+
+    func stopLoginConnection() {
+        if loginConnectionActive && connectionRequested { toggleConnection() }
+    }
+
     func toggleConnection(policy: EditorPolicy = .strict) {
         guard isEditor, !editorLoadFailed else { return }
         if connectionRequested {
+            loginConnectionActive = false
             connectionPolicy = nil
             runtime.stop()
             deviceStatus = "Offline"

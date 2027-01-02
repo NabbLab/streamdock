@@ -19,7 +19,7 @@ compatibility. A SwiftUI app is the primary editor and runtime; a userspace
 Development validation is on macOS (Apple Silicon). There is no supported
 install or distribution release yet.
 
-The ordinary editor starts offline and does not register at login. To bring an existing native StreamDock layout into the editor, choose **Import Layout…** while disconnected and review the selected YAML file before confirming. The separate [Debug hardware trial](docs/m18-phase-2.md#launch-at-login-and-rollback) has an opt-in **Launch at Login** setting; it is not a distribution feature.
+The ordinary editor starts offline by default. To bring an existing native StreamDock layout into the editor, choose **Import Layout…** while disconnected and review the selected YAML file before confirming. On macOS 15+, an installed copy can opt into [Launch at Login](macos/README.md#launch-at-login) for built-in physical controls only. Importing a layout never enables it.
 
 ## Highlights
 
@@ -34,7 +34,7 @@ The ordinary editor starts offline and does not register at login. To bring an e
   previous / first / next out of the box. Select **Left**, **Center** or **Right**
   below the native grid to override a button per page. **No Action** disables
   paging for that button. **Restore Default** removes the override.
-- **M18 device lighting** — choose **Device Default** to restore the built-in effect,
+- **M18 device lighting** — open **Lighting Settings…** from the editor to go to **Settings → Deck**. Choose **Device Default** to restore the built-in effect,
   **Off**, or **Solid** with the RGB picker. Save applies the setting across pages.
   Returning to Solid restores its last color, even after saving another mode.
   For Solid or Device Default, **LED brightness** sets 0–100% separately from

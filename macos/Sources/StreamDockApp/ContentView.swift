@@ -279,6 +279,7 @@ private struct PageSidebar: View {
 
 private struct DeckEditorView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.openSettings) private var openSettings
 
     private var header: some View {
         HStack {
@@ -322,8 +323,15 @@ private struct DeckEditorView: View {
                     if !profile.controls.isEmpty { BottomButtonRow(profile: profile) }
                     if profile.supportsColor || profile.supportsReset || profile.supportsLEDBrightness {
                         Divider()
-                        LightingEditor(profile: profile, settings: $model.configuration.settings)
-                            .disabled(model.isHardwareDiagnostic)
+                        if model.isLocalTrial {
+                            LightingEditor(profile: profile, settings: $model.configuration.settings, compact: true)
+                                .disabled(model.isHardwareDiagnostic)
+                        } else if !model.isHardwareDiagnostic {
+                            Button("Lighting Settings…", systemImage: "lightbulb") {
+                                model.settingsPane = .deck
+                                openSettings()
+                            }
+                        }
                     }
                 } else {
                     Text("Choose a supported device model and save to connect. Your layout is preserved.")
@@ -592,9 +600,10 @@ private extension Color {
     }
 }
 
-private struct LightingEditor: View {
+struct LightingEditor: View {
     let profile: DeviceProfile
     @Binding var settings: DeckSettings
+    var compact = false
     private var lighting: DeckLighting { settings.lighting }
     private enum Mode { case unchanged, deviceDefault, off, solid }
 
@@ -626,10 +635,13 @@ private struct LightingEditor: View {
     }
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 16) { controls }
-                .fixedSize(horizontal: true, vertical: false)
-            VStack(alignment: .leading, spacing: 8) { controls }
+        if compact {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) { controls }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 8) { controls }
+            }
+        } else {
+            controls
         }
     }
 
@@ -637,7 +649,7 @@ private struct LightingEditor: View {
         Group {
             if profile.supportsColor || profile.supportsReset {
                 HStack {
-                    Picker("Device lighting", selection: mode) {
+                    Picker(compact ? "Device lighting" : "Effect", selection: mode) {
                         if !supportsCurrentMode {
                             Text("Saved mode unavailable").tag(Mode.unchanged)
                         } else if lighting == .unchanged {
@@ -650,7 +662,7 @@ private struct LightingEditor: View {
                         }
                     }
                     if profile.supportsColor, case let .solid(rgb) = lighting {
-                        ColorPicker("RGB", selection: Binding(get: {
+                        ColorPicker(compact ? "RGB" : "Color", selection: Binding(get: {
                             Color(.sRGB, red: Double(rgb.red) / 255, green: Double(rgb.green) / 255,
                                   blue: Double(rgb.blue) / 255)
                         }, set: { color in

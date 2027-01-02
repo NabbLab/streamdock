@@ -30,8 +30,8 @@ private struct BackgroundCapableApp: App {
 
     var body: some Scene {
         EditorScene(model: model)
-            .defaultLaunchBehavior(model.isBackgroundTrial ? .suppressed : .automatic)
-            .restorationBehavior(model.isBackgroundTrial ? .disabled : .automatic)
+            .defaultLaunchBehavior(model.isBackgroundTrial || model.isBackgroundLogin ? .suppressed : .automatic)
+            .restorationBehavior(model.isBackgroundTrial || model.isBackgroundLogin ? .disabled : .automatic)
         AppServices(model: model)
     }
 }
@@ -159,12 +159,42 @@ struct SettingsView: View {
     @StateObject private var settings = SettingsModel()
 
     var body: some View {
-        Form {
-            Section("Deck Settings") {
-                LabeledContent("Brightness") {
+        if model.isEditor {
+            TabView(selection: $model.settingsPane) {
+                Form {
+                    deckSections
+                    Section("Offline editor") {
+                        Text(model.configurationURL.path).textSelection(.enabled)
+                        Text("Physical Shortcuts require separate consent each connection. Direct commands, scripts, app launches and phone controls are unavailable.")
+                    }
+                }
+                .formStyle(.grouped)
+                .tabItem { Label("Deck", systemImage: "rectangle.grid.3x2") }
+                .tag(SettingsPane.deck)
+                if #available(macOS 15, *) {
+                    Form { Section("Startup") { EditorLogin() } }
+                        .formStyle(.grouped)
+                        .tabItem { Label("Startup", systemImage: "power") }
+                        .tag(SettingsPane.startup)
+                }
+            }
+            .padding()
+        } else {
+            Form { deckSections; liveSettings }
+                .formStyle(.grouped)
+                .padding()
+        }
+    }
+
+    private var deckSections: some View {
+        Group {
+            Section("Button Displays") {
+                LabeledContent("LCD brightness") {
                     HStack {
                         Slider(value: brightness, in: 0...100, step: 1)
                             .frame(width: 220)
+                            .accessibilityLabel("LCD brightness")
+                            .accessibilityValue("\(model.configuration.settings.brightness)%")
                         Text("\(model.configuration.settings.brightness)%")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -178,23 +208,21 @@ struct SettingsView: View {
                 }
                 .help("Turn the deck displays off after this much inactivity")
                 .accessibilityIdentifier("screen-off-picker")
-
+            }
+            if let profile = model.profile,
+               profile.supportsColor || profile.supportsReset || profile.supportsLEDBrightness {
+                Section("Perimeter Lighting") {
+                    LightingEditor(profile: profile, settings: $model.configuration.settings)
+                        .disabled(model.isHardwareDiagnostic || model.editorLoadFailed)
+                }
+            }
+            Section {
                 Button("Save Configuration") { model.save() }
                     .disabled(!model.isDirty || model.editorLoadFailed || model.isHardwareDiagnostic)
                     .accessibilityIdentifier("settings-save-button")
             }
 
-            if model.isEditor {
-                Section("Offline editor") {
-                    Text(model.configurationURL.path).textSelection(.enabled)
-                    Text("Physical Shortcuts require separate consent each connection. Direct commands, scripts, apps, login and phone controls are unavailable.")
-                }
-            } else {
-                liveSettings
-            }
         }
-        .formStyle(.grouped)
-        .padding()
     }
 
     @ViewBuilder
@@ -315,6 +343,105 @@ struct SettingsView: View {
         }
         let hours = Int((minutes / 60).rounded())
         return hours == 1 ? "1 hour" : "\(hours) hours"
+    }
+}
+
+@available(macOS 15, *)
+struct EditorLogin: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var record = Self.saved
+    @State private var status = SMAppService.mainApp.status
+    @State private var failure: String?
+
+    private static let bundleID = "com.nabblab.StreamDock"
+    private static let key = "EditorBuiltInsLoginV1"
+
+    private static var installedPath: String? {
+        guard Bundle.main.bundleIdentifier == bundleID else { return nil }
+        let bundle = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+        let parent = bundle.deletingLastPathComponent().path
+        guard bundle.pathExtension == "app", parent == "/Applications" || parent == homeApps.path else { return nil }
+        return bundle.path
+    }
+
+    private static var saved: String? {
+        guard Bundle.main.bundleIdentifier == bundleID else { return nil }
+        return UserDefaults.standard.persistentDomain(forName: bundleID)?[key] as? String
+    }
+
+    private static var eligibleConsole: Bool { DeckSession.current(localTrial: true) == .trialConsole }
+
+    static func startupPolicy(environment: [String: String], hasSavedLayout: Bool) -> EditorPolicy? {
+        guard let path = installedPath, saved == path else { return nil }
+        return EditorLoginPolicy.connection(installedPath: path, consentPath: saved,
+            serviceEnabled: SMAppService.mainApp.status == .enabled, hasSavedLayout: hasSavedLayout,
+            eligibleConsole: eligibleConsole, startupOverride: environment.keys.contains { $0.hasPrefix("STREAMDOCK_") })
+    }
+
+    private var pendingRemoval: String? { Self.installedPath.map { $0 + "/pending-removal" } }
+    private var optedIn: Bool { Self.installedPath != nil && record == Self.installedPath }
+    private var needsRemoval: Bool { pendingRemoval != nil && record == pendingRemoval }
+    private var available: Bool { status == .notRegistered || status == .notFound }
+
+    private var detail: String {
+        if needsRemoval { return "Off. Retry removing the macOS login item." }
+        if Self.installedPath == nil { return "Available when StreamDock is installed in Applications." }
+        if optedIn && status == .requiresApproval { return "Approval required in System Settings → General → Login Items." }
+        if optedIn && status != .enabled { return "Off in macOS. Turn this off before enabling it again." }
+        if !optedIn && (record != nil || !available) { return "Check Login Items for an existing StreamDock entry." }
+        if !optedIn && !model.canEnableLogin { return "Save a supported deck layout first." }
+        return "Starts in the menu bar and connects the saved deck. Anyone at the deck can use built-in controls, even while the Mac is locked. Shortcuts still require a separate connection."
+    }
+
+    var body: some View {
+        Toggle("Launch at Login", isOn: Binding(get: { optedIn }, set: change))
+            .disabled(!optedIn && !(Self.installedPath != nil && record == nil && available && model.canEnableLogin))
+            .onAppear { refresh() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+        Text(detail).foregroundStyle(.secondary)
+        if let failure { Text(failure).foregroundStyle(.red) }
+        if needsRemoval { Button("Retry Removal") { change(false) } }
+        if status == .requiresApproval || (!optedIn && !available) {
+            Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
+        }
+    }
+
+    private func refresh() {
+        status = SMAppService.mainApp.status
+        record = Self.saved
+    }
+
+    private func change(_ enabled: Bool) {
+        refresh()
+        failure = nil
+        guard let path = Self.installedPath, let pendingRemoval else { return }
+        let service = SMAppService.mainApp
+        let defaults = UserDefaults.standard
+        defer { refresh() }
+        do {
+            if enabled {
+                guard record == nil, available, model.canEnableLogin, Self.eligibleConsole else {
+                    failure = "Couldn’t enable startup. Check the saved layout and your macOS login settings."
+                    return
+                }
+                try service.register()
+                if service.status == .enabled || service.status == .requiresApproval {
+                    defaults.set(path, forKey: Self.key)
+                } else {
+                    defaults.set(pendingRemoval, forKey: Self.key)
+                    failure = "macOS didn’t enable the login item."
+                }
+            } else {
+                guard optedIn || needsRemoval else { return }
+                defaults.set(pendingRemoval, forKey: Self.key)
+                model.stopLoginConnection()
+                if service.status != .notRegistered { try service.unregister() }
+                defaults.removeObject(forKey: Self.key)
+            }
+        } catch {
+            failure = error.localizedDescription
+        }
     }
 }
 

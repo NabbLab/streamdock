@@ -10,6 +10,7 @@ Start with [README](../README.md) and the [native architecture and build guide](
 
 ## Planned work
 
+- Validate standard **Settings → Startup → Launch at Login** on an authorized installed copy: macOS registration and removal, actual sign-in, one controller on the M18, and denial of Shortcuts. The isolated build tests do not prove OS registration or real sign-in. **Settings → Deck** owns LCD and perimeter lighting for the ordinary app; the Debug trial remains separate.
 - Extend verification on the M18 before broadening compatibility claims. New profiles require documented wire behavior, automated coverage and physical validation.
 - Explore [read-only model suggestions](m18-phase-2.md#read-only-discovery-plan). Keep manual selection and require confirmation for ambiguous matches. Automatic model detection is not implemented.
 - On one M18, built-in page navigation and a locally assigned notification-only Shortcut worked both unlocked and with the Mac awake at the lock screen. The Shortcut used manual catalog refresh and the separate per-connection opt-in. Display-off, system sleep, and a clean-account install are not covered by that check. Ordinary mode never discovers or imports legacy layouts on launch and does not run direct commands. The manual YAML importer backs up a previous editor layout and opens the imported layout offline with no imported Shortcut bindings. See the [release process](releases.md) for the remaining gates.

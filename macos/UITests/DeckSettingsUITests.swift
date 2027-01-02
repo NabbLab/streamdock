@@ -5,14 +5,14 @@ import XCTest
 final class DeckSettingsUITests: StreamDockUITestCase {
     func testScreenOffPickerPersistsSelection() throws {
         XCTAssertFalse(
-            app.windows.firstMatch.staticTexts["Deck Settings"].exists,
-            "Deck Settings should no longer appear in the editor sidebar"
+            app.windows.firstMatch.staticTexts["Button Displays"].exists,
+            "Display settings should not appear in the editor sidebar"
         )
 
         openSettings()
         XCTAssertTrue(
-            app.staticTexts["Deck Settings"].waitForExistence(timeout: 5),
-            "Settings should show the Deck Settings header"
+            app.staticTexts["Button Displays"].waitForExistence(timeout: 5),
+            "Settings should show the Button Displays header"
         )
 
         let picker = app.popUpButtons["screen-off-picker"]

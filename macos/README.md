@@ -17,7 +17,7 @@ Arbitrary user-authored Python and shell execution, user-selected scripts, and
 direct HID access are core product features and are not compatible with a normal
 Mac App Store sandbox.
 
-Ordinary launch opens an offline editor. Save writes the layout to
+By default, ordinary launch opens an offline editor. Save writes the layout to
 `~/Library/Application Support/NabbLab StreamDock/editor.yaml`. It does not discover or import legacy layouts on launch. Release builds use a separate bundle identifier (`com.nabblab.StreamDock`) and reject developer mode overrides. Use a separate bundle location from any upstream install.
 
 ### Import a layout
@@ -59,9 +59,21 @@ but cannot undo work already started.
 Refresh only lists entries. The physical handler checks the saved selection
 against the current catalog and rechecks connection and console access
 immediately before launching `/usr/bin/shortcuts run <UUID>`. Busy presses
-are dropped. There is no inspector run, direct command execution, login
-registration, secrets, shell setup, control socket or phone server.
+are dropped. There is no inspector run, direct command execution,
+secrets, shell setup, control socket or phone server.
 This is experimental and has not been validated on hardware for this workflow.
+
+### Deck settings
+
+**Lighting Settings…** in the editor opens **Settings → Deck**. **LCD brightness** controls the button displays. **Perimeter Lighting** controls the M18’s effect, color and LED brightness independently. Both use the same layout draft; **Save Configuration** applies the changes to the saved layout.
+
+### Launch at login
+
+On macOS 15+, after saving a supported layout in a standard copy installed in Applications (system-wide or personal), open **Settings → Startup → Launch at Login**. This is off by default. If macOS asks for approval, use **Open Login Items**. With both app consent and macOS approval, launch in the confirmed local console starts in the menu bar and requests a built-ins-only connection. Anyone at the deck can use those controls even while the Mac is locked. Shortcuts, commands and LAN control never start this way. To use Shortcuts, disconnect and explicitly choose the separate Shortcut connection option.
+
+Opening the app from Finder can also start in the menu bar while opted in. Use **Open Editor** in the menu bar to show the window. Turn off Launch at Login in StreamDock before moving or uninstalling the app; this revokes its consent before asking macOS to remove the login item. If a separate trial still owns the deck or has its own login item, keep only one controller active. Actual sign-in and USB behavior require a separate live validation.
+
+### Legacy live configuration
 
 Only explicitly enabled legacy live mode in a confirmed unlocked session
 uses the following import path; it is not a supported first-run workflow.

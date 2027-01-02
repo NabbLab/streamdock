@@ -312,3 +312,13 @@ public enum EditorPolicy: Sendable {
         return key.trigger.kind.isEditorBuiltIn || (self == .localShortcuts && key.trigger.kind == .shortcut)
     }
 }
+
+public enum EditorLoginPolicy {
+    public static func connection(installedPath: String?, consentPath: String?, serviceEnabled: Bool,
+                                  hasSavedLayout: Bool, eligibleConsole: Bool,
+                                  startupOverride: Bool) -> EditorPolicy? {
+        guard let installedPath, consentPath == installedPath, serviceEnabled,
+              hasSavedLayout, eligibleConsole, !startupOverride else { return nil }
+        return .localBuiltIns
+    }
+}
