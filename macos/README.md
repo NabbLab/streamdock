@@ -29,9 +29,11 @@ The editor remains offline. External images, direct app launches, scripts and co
 ### Connect the deck
 
 Select a supported model, save any changes and choose **Connect**. The device uses
-the last saved layout. **Connect** requires affirmative unlock at connection and
-on each physical press. The undocumented lock field can be absent. Missing
-information never establishes unlock.
+the last saved layout. **Connect** requires confirmed local console and login
+to attach. Strict physical presses require affirmative unlock at receipt and
+dispatch. If macOS does not report the undocumented lock field, the deck can
+display the saved layout but strict presses remain paused. Missing information
+never establishes unlock.
 
 **Connect with locked controls…** asks for consent for one connection and
 shows a warning while enabled. Anyone at the deck can navigate pages, sleep or
@@ -66,6 +68,11 @@ This is experimental and has not been validated on hardware for this workflow.
 ### Deck settings
 
 **Lighting Settings…** in the editor opens **Settings → Deck**. **LCD brightness** controls the button displays. **Perimeter Lighting** controls the M18’s effect, color and LED brightness independently. Both use the same layout draft; **Save Configuration** applies the changes to the saved layout.
+
+The LCD value is a configured target (80% if unset), not hardware readback.
+If the LCD report is rejected during an editor save, StreamDock shows a warning
+and still attempts the layout redraw. A genuine disconnect or a failure of a
+required transport write still ends the editor connection.
 
 ### Launch at login
 

@@ -275,11 +275,23 @@ public final class DeckRuntimeController {
     private var editor: Bool { editorPolicy != nil }
     public var onEditorAccessLost: (() -> Void)?
     private var sessionCheck: Task<Void, Never>?
+    private var strictPressesEnabled: Bool?
+    private var editorLCDBrightnessWriteFailed = false
 
     private func checkAccess() -> Bool {
-        guard let editorPolicy, !editorSession(editorPolicy) else { return true }
-        endEditorConnection(status: editorPolicy == .strict ? "Offline · unlock not confirmed" : "Offline · local login not confirmed")
+        // Console/login qualifies attachment, but never authorizes a strict press.
+        guard editor, !editorSession(.localBuiltIns) else { return true }
+        endEditorConnection(status: "Offline · local login not confirmed")
         return false
+    }
+
+    private func publishConnectedStatus() {
+        let allowed = editorPolicy == .strict ? editorSession(.strict) : nil
+        strictPressesEnabled = allowed
+        let label = asleep ? (allowed == false ? "Deck asleep" : "Deck asleep · press any key to wake") : "Connected"
+        let gate = allowed == false ? " · presses paused: unlock not confirmed" : ""
+        let brightness = editorLCDBrightnessWriteFailed ? " · LCD brightness write failed" : ""
+        onStatusChange?(label + gate + brightness)
     }
 
     private func endEditorConnection(status: String) {
@@ -328,7 +340,10 @@ public final class DeckRuntimeController {
             sessionCheck = Task { [weak self] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                    guard self?.session == token, self?.checkAccess() == true else { return }
+                    guard let self, self.session == token, self.checkAccess() else { return }
+                    if self.editorPolicy == .strict, self.strictPressesEnabled != self.editorSession(.strict) {
+                        self.publishConnectedStatus()
+                    }
                 }
             }
         }
@@ -343,9 +358,10 @@ public final class DeckRuntimeController {
             }
             let received: DeckSession = hardwareDiagnostic || !isDown || editor
                 ? .unknown : .current(localTrial: localTrial)
-            if let editorPolicy, !editorSession(editorPolicy) {
+            if editor, !editorSession(.localBuiltIns) {
                 revoked.withLock { $0 = true }
             }
+            let strictAllowedAtReceipt = editorPolicy != .strict || (isDown && editorSession(.strict))
             Task { @MainActor in
                 guard let self, self.session == token else { return }
                 if editor, revoked.withLock({ $0 }) {
@@ -359,7 +375,9 @@ public final class DeckRuntimeController {
                 // Track releases and held buttons even when the display changed.
                 guard self.pressFilter.accepts(position: position, isDown: isDown) else { return }
                 if editor {
-                    guard let display, displayGeneration.withLock({ $0 == display }) else { return }
+                    guard let display, displayGeneration.withLock({ $0 == display }),
+                          strictAllowedAtReceipt, let policy = self.editorPolicy,
+                          self.editorSession(policy), !revoked.withLock({ $0 }) else { return }
                 }
                 self.handle(position: position, isDown: isDown, received: received) { id in
                     guard editorPolicy == .localShortcuts, let display else { return }
@@ -398,6 +416,8 @@ public final class DeckRuntimeController {
         cancelStartupLEDBrightness()
         displayGeneration.withLock { $0 = nil }
         editorPolicy = nil
+        strictPressesEnabled = nil
+        editorLCDBrightnessWriteFailed = false
         guard session != nil else { return }
         session = nil
         sessionCheck?.cancel()
@@ -444,7 +464,15 @@ public final class DeckRuntimeController {
         }
         guard session != nil, device.isConnected, !asleep else { return }
         do {
-            try device.setBrightness(configuration.settings.brightness)
+            do {
+                try device.setBrightness(configuration.settings.brightness)
+                editorLCDBrightnessWriteFailed = false
+            } catch HIDDeviceError.writeFailed(let code) where editor {
+                // A rejected LCD report alone doesn't prove the transport is gone.
+                // Redraw and leave removal/heartbeat/required-write recovery intact.
+                editorLCDBrightnessWriteFailed = true
+                logger.error("Editor LCD brightness write failed on save (IOKit \(code))")
+            }
             try renderActivePage()
             applyLighting(.saved)
         } catch {
@@ -512,7 +540,7 @@ public final class DeckRuntimeController {
             try renderKey(key)
         }
         if editor { displayGeneration.withLock { $0 = UUID() } }
-        onStatusChange?("Connected")
+        publishConnectedStatus()
     }
 
     private func renderKey(_ key: KeyConfiguration) throws {
@@ -576,7 +604,7 @@ public final class DeckRuntimeController {
             // A sleeping deck accepts wake-only presses, including after an asleep save.
             if editor { displayGeneration.withLock { $0 = UUID() } }
             applyLighting(.sleep)
-            onStatusChange?("Deck asleep · press any key to wake")
+            publishConnectedStatus()
         } catch { handleOperationalError(error) }
     }
 
@@ -653,7 +681,8 @@ public final class DeckRuntimeController {
         }) { [weak self, editorCatalog] result in
             editorCatalog.releaseSelection()
             guard self?.session == token else { return }
-            self?.onStatusChange?(result == nil ? "Shortcut denied or failed" : "Connected")
+            if result == nil { self?.onStatusChange?("Shortcut denied or failed") }
+            else { self?.publishConnectedStatus() }
         }
     }
 
@@ -737,7 +766,7 @@ public final class DeckRuntimeController {
                 return
             }
             if result?.changed == true {
-                onStatusChange?("Connected")
+                publishConnectedStatus()
             } else {
                 onStatusChange?("Mute unsupported or failed")
             }

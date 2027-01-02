@@ -201,6 +201,9 @@ struct SettingsView: View {
                             .frame(width: 42, alignment: .trailing)
                     }
                 }
+                Text("Configured level, not a reading from the deck. Save Configuration applies changes.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Picker("Screen Off", selection: screenOffSelection) {
                     ForEach(screenOffOptions, id: \.self) { option in
                         Text(screenOffLabel(for: option)).tag(option)
