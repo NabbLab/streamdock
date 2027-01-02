@@ -18,6 +18,7 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
     var connections = 0
     var output = [String]()
     var ledPercentages = [UInt8]()
+    var onLEDBrightness: (() -> Void)?
     var images = [Int: Data]()
     var removal: StreamDockHIDDevice.RemovalHandler?
 
@@ -41,11 +42,56 @@ private final class RecordingDriver: DeckDriver, @unchecked Sendable {
     func setLEDBrightness(_ percent: UInt8) {
         output.append("brightness")
         ledPercentages.append(percent)
+        onLEDBrightness?()
     }
     func resetLighting() { output.append("reset") }
 }
 
 final class DeviceProfileTests: XCTestCase {
+    @MainActor
+    func testM18ReappliesSavedBrightnessWithoutRewritingColor() async {
+        let driver = RecordingDriver(.m18)
+        let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in true })
+        defer { runtime.stop() }
+        var layout = DeckConfiguration()
+        layout.settings.lighting = .solid(.black)
+        layout.settings.ledBrightness = 5
+        let reapplied = expectation(description: "brightness-only settle write")
+        driver.onLEDBrightness = {
+            if driver.ledPercentages.count == 2 { reapplied.fulfill() }
+        }
+        defer { driver.onLEDBrightness = nil }
+        runtime.startEditor(configuration: layout, policy: .localBuiltIns)
+        XCTAssertEqual(driver.ledPercentages, [5])
+        await fulfillment(of: [reapplied], timeout: 1)
+        XCTAssertEqual(Array(driver.output.suffix(3)), ["color", "brightness", "brightness"])
+        XCTAssertEqual(driver.ledPercentages, [5, 5])
+    }
+
+    @MainActor
+    func testM18CancelsPendingStartupBrightnessOnSaveSleepAndDisconnect() async throws {
+        for event in ["save", "sleep", "disconnect"] {
+            let driver = RecordingDriver(.m18)
+            let runtime = DeckRuntimeController(driver: driver, editorSession: { _ in true })
+            defer { runtime.stop() }
+            var layout = DeckConfiguration()
+            layout.settings.lighting = .solid(.black)
+            layout.settings.ledBrightness = 5
+            runtime.startEditor(configuration: layout, policy: .localBuiltIns)
+            let pending = try XCTUnwrap(runtime.startupLEDBrightnessTask)
+            switch event {
+            case "save":
+                layout.settings.ledBrightness = 9
+                runtime.update(configuration: layout)
+            case "sleep": runtime.sleepDeck()
+            default: runtime.stop()
+            }
+            XCTAssertTrue(pending.isCancelled, event)
+            await pending.value
+            XCTAssertEqual(driver.ledPercentages, event == "save" ? [5, 9] : [5], event)
+        }
+    }
+
     @MainActor
     func testM18SendsSavedLEDBrightnessOnConnectionBeforeAnyEdit() throws {
         let saved = try YAMLDecoder().decode(DeckConfiguration.self, from: """

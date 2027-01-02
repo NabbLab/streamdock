@@ -217,6 +217,7 @@ public final class DeckRuntimeController {
     private var activePageIndex = 0
     private var heartbeat: DeviceHeartbeat?
     private var reconnectTask: Task<Void, Never>?
+    private(set) var startupLEDBrightnessTask: Task<Void, Never>?
     private var powerObservers: [NSObjectProtocol] = []
     private var asleep = false
     private var restoreSleepAfterReconnect = false
@@ -394,6 +395,7 @@ public final class DeckRuntimeController {
     }
 
     private func endSession() {
+        cancelStartupLEDBrightness()
         displayGeneration.withLock { $0 = nil }
         editorPolicy = nil
         guard session != nil else { return }
@@ -416,6 +418,7 @@ public final class DeckRuntimeController {
 
     public func update(configuration: DeckConfiguration) {
         guard (!lastModeWasEditor || session != nil), checkAccess() else { return }
+        cancelStartupLEDBrightness()
         flashes.cancelAll()
         let changedModel = self.configuration.settings.deviceModel != configuration.settings.deviceModel
         if changedModel && editor {
@@ -464,9 +467,37 @@ public final class DeckRuntimeController {
             if profile.supportsLEDBrightness, let percent = event.brightness(for: configuration.settings, asleep: asleep,
                                                diagnostic: hardwareDiagnostic) {
                 try device.setLEDBrightness(percent)
+                if event == .connected, profile.id == DeviceProfile.m18.id {
+                    reapplyStartupLEDBrightness(percent)
+                }
             }
         }
         catch { logger.error("Optional deck lighting write failed: \(error.localizedDescription)") }
+    }
+
+    private func cancelStartupLEDBrightness() {
+        startupLEDBrightnessTask?.cancel()
+        startupLEDBrightnessTask = nil
+    }
+
+    private func reapplyStartupLEDBrightness(_ percent: UInt8) {
+        guard let token = session else { return }
+        cancelStartupLEDBrightness()
+        // The M18 can apply the startup color without applying the immediately
+        // following brightness. Give it one brightness-only write after settling.
+        startupLEDBrightnessTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self, !Task.isCancelled, session == token else { return }
+            startupLEDBrightnessTask = nil
+            guard !asleep, device.isConnected, checkAccess(),
+                  !localTrial || DeckSession.current(localTrial: true) == .trialConsole else { return }
+            do {
+                try device.setLEDBrightness(percent)
+                logger.info("M18 startup LED brightness reapplied")
+            } catch {
+                logger.error("Optional deck lighting write failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     public func renderActivePage() throws {
@@ -536,6 +567,7 @@ public final class DeckRuntimeController {
     /// Puts the deck's displays to sleep; the next hardware press wakes it.
     public func sleepDeck() {
         guard session != nil, device.isConnected, !asleep else { return }
+        cancelStartupLEDBrightness()
         do {
             if editor { displayGeneration.withLock { $0 = nil } }
             try device.sleepDisplay()
@@ -765,6 +797,7 @@ public final class DeckRuntimeController {
     }
 
     private func beginRecovery(status: String, reconnectAfter delay: TimeInterval) {
+        cancelStartupLEDBrightness()
         if editor {
             endEditorConnection(status: "Connection lost · choose Connect to retry")
             return
@@ -843,6 +876,7 @@ public final class DeckRuntimeController {
     }
 
     private func systemWillSleep() {
+        cancelStartupLEDBrightness()
         if editor {
             endEditorConnection(status: "Offline after sleep · choose Connect to resume")
             return
