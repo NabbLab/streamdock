@@ -6,7 +6,7 @@ StreamDock is an MIT-licensed derivative of [upstream StreamDock](https://github
 
 ## Build and test
 
-CI uses a GitHub-hosted macOS runner with read-only repository access and no signing credentials. Pull requests and pushes to `main` run the Python and Swift checks and build an ad-hoc signed Release package. CI does not connect to a deck or exercise a logged-in user's Shortcuts. For local validation, use Xcode and uv (the locked `hidapi` wheel supplies the Python HID bindings on Apple Silicon):
+CI uses GitHub’s Apple Silicon `xcode-27` runner with Xcode 27.2 selected for the Swift checks and packaging. The workflow has read-only repository access and no signing credentials. Pull requests and pushes to `main` run the Python and Swift checks and build an ad-hoc signed Release package. CI does not connect to a deck or exercise a logged-in user's Shortcuts. For local validation, use Xcode and uv (the locked `hidapi` wheel supplies the Python HID bindings on Apple Silicon):
 
 ```sh
 uv sync --locked --group dev --python 3.12
