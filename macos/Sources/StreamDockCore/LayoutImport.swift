@@ -32,6 +32,10 @@ public enum LayoutImport {
         /// Re-read the destination before replacing it. The source is never opened for writing.
         @discardableResult
         public func commit() throws -> URL? {
+            try commitWithSnapshot().backup
+        }
+
+        public func commitWithSnapshot() throws -> (backup: URL?, bytes: Data) {
             guard try LayoutImport.read(destination, allowMissing: true) == previous else {
                 throw ImportError.destinationChanged
             }
@@ -47,8 +51,8 @@ public enum LayoutImport {
                     try previous.bytes.write(to: file, options: .atomic)
                     backup = file
                 }
-                try ConfigurationStore().save(configuration, to: destination)
-                return backup
+                let bytes = try ConfigurationStore().save(configuration, to: destination)
+                return (backup, bytes)
             } catch {
                 throw ImportError.saveFailed
             }

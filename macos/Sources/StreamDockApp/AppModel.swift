@@ -58,6 +58,16 @@ final class AppModel: ObservableObject {
     let isEditor: Bool
     @Published private(set) var editorLoadFailed = false
     @Published private(set) var connectionPolicy: EditorPolicy?
+    @Published private(set) var editorPermissions: EditorPolicy = .strict
+    private let editorLightingBatch = EditorLightingBatch()
+    private var editorLayoutBytes: Data?
+    @Published private var pendingEditorLighting: DeckSettings?
+    @Published private(set) var lightingSaveError: String?
+    var editorLightingSettings: DeckSettings { pendingEditorLighting ?? savedConfiguration.settings }
+    private var editorPermissionStore: EditorPermissionStore? {
+        guard let domain = Bundle.main.bundleIdentifier else { return nil }
+        return EditorPermissionStore(domain: domain, path: Bundle.main.bundleURL.resolvingSymlinksInPath().path)
+    }
     var connectionRequested: Bool { connectionPolicy != nil }
     let isHardwareDiagnostic: Bool
     let isShortcutPreview: Bool
@@ -101,7 +111,9 @@ final class AppModel: ObservableObject {
             executor = ActionExecutor(loginShellPath: "", baseEnvironment: [:])
             configurationURL = ConfigurationStore.editorURL
             do {
-                configuration = try ShortcutBindings(layout: configurationURL).restore(store.loadEditor(from: configurationURL))
+                let snapshot = try store.editorSnapshot(from: configurationURL)
+                configuration = ShortcutBindings(layout: configurationURL).restore(snapshot.layout)
+                editorLayoutBytes = snapshot.bytes
             } catch {
                 configuration = .init()
                 editorLoadFailed = true
@@ -110,6 +122,7 @@ final class AppModel: ObservableObject {
             savedConfiguration = configuration
             selectedPageID = configuration.pages.first?.id
             deviceStatus = editorLoadFailed ? "Offline · layout unreadable" : "Offline"
+            editorPermissions = editorPermissionStore?.load() ?? .strict
             runtime.onStatusChange = { [weak self] status in self?.deviceStatus = status }
             runtime.onEditorAccessLost = { [weak self] in
                 self?.connectionPolicy = nil
@@ -117,7 +130,8 @@ final class AppModel: ObservableObject {
             }
             observeTermination()
             if #available(macOS 15, *),
-               let policy = EditorLogin.startupPolicy(environment: environment, hasSavedLayout: canEnableLogin) {
+               let policy = EditorLogin.startupPolicy(environment: environment, hasSavedLayout: canEnableLogin,
+                                                      permissions: editorPermissions) {
                 isBackgroundLogin = true
                 loginConnectionActive = true
                 toggleConnection(policy: policy)
@@ -254,6 +268,7 @@ final class AppModel: ObservableObject {
                 self?.controlServer?.stop()
                 self?.webControlServer?.stop()
                 self?.runtime.stop()
+                self?.editorLightingBatch.flush()
                 self?.executor.cancelAll()
             }
         }
@@ -374,7 +389,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var canImportLayout: Bool { isEditor && !connectionRequested && !isDirty }
+    var canImportLayout: Bool { isEditor && !connectionRequested && !isDirty && pendingEditorLighting == nil }
 
     func previewLayout(_ source: URL) throws -> LayoutImport.Preview {
         guard canImportLayout else { throw LayoutImport.ImportError.destinationChanged }
@@ -389,12 +404,13 @@ final class AppModel: ObservableObject {
             return
         }
         do {
-            try preview.commit()
+            editorLayoutBytes = try preview.commitWithSnapshot().bytes
             configuration = preview.configuration
             savedConfiguration = preview.configuration
             selectedPageID = configuration.pages.first?.id
             selectedPosition = nil
             editorLoadFailed = false
+            lightingSaveError = nil
             deviceStatus = "Offline"
         } catch {
             executionError = error.localizedDescription
@@ -410,7 +426,60 @@ final class AppModel: ObservableObject {
         if loginConnectionActive && connectionRequested { toggleConnection() }
     }
 
-    func toggleConnection(policy: EditorPolicy = .strict) {
+    func changeEditorPermissions(builtIns: Bool? = nil, shortcuts: Bool? = nil) {
+        guard isEditor else { return }
+        let requested = EditorPolicy(lockedBuiltIns: builtIns ?? editorPermissions.lockedBuiltIns,
+                                     lockedShortcuts: shortcuts ?? editorPermissions.lockedShortcuts)
+        guard requested != editorPermissions else { return }
+        let granting = (requested.lockedBuiltIns && !editorPermissions.lockedBuiltIns)
+            || (requested.lockedShortcuts && !editorPermissions.lockedShortcuts)
+        guard !granting || EditorPolicy.localBuiltIns.currentAccess() else {
+            executionError = "To allow locked actions, use StreamDock from this account’s local Mac session."
+            return
+        }
+        runtime.replaceEditorPolicy {
+            guard editorPermissionStore?.save(requested) == true else {
+                _ = editorPermissionStore?.save(.strict)
+                editorPermissions = .strict
+                if connectionRequested { connectionPolicy = .strict }
+                executionError = "Couldn’t save deck permissions. Locked actions are off for this session."
+                return .strict
+            }
+            editorPermissions = requested
+            if connectionRequested { connectionPolicy = requested }
+            return requested
+        }
+        prepareEditorShortcuts()
+    }
+
+    private func prepareEditorShortcuts() {
+        guard connectionPolicy?.lockedShortcuts == true else { return }
+        runtime.editorCatalog.prepareSavedBindings(in: savedConfiguration)
+    }
+
+    func stageEditorLighting(_ settings: DeckSettings) {
+        guard isEditor, !editorLoadFailed, settings != editorLightingSettings else { return }
+        pendingEditorLighting = settings
+        lightingSaveError = nil
+        editorLightingBatch.stage(settings) { [weak self] in self?.persistEditorLighting($0) }
+    }
+
+    private func persistEditorLighting(_ settings: DeckSettings) {
+        defer { pendingEditorLighting = nil }
+        guard settings != savedConfiguration.settings else { return }
+        do {
+            let result = try store.saveEditorLighting(settings, applied: savedConfiguration, draft: configuration,
+                                                      previousBytes: editorLayoutBytes, to: configurationURL)
+            editorLayoutBytes = result.bytes
+            savedConfiguration = result.applied
+            configuration = result.draft
+            if connectionRequested { runtime.updateEditorLighting(result.applied.settings) }
+        } catch {
+            lightingSaveError = "Lighting wasn’t saved. \(error.localizedDescription)"
+        }
+    }
+
+    func toggleConnection(policy: EditorPolicy? = nil) {
         guard isEditor, !editorLoadFailed else { return }
         if connectionRequested {
             loginConnectionActive = false
@@ -423,12 +492,15 @@ final class AppModel: ObservableObject {
             deviceStatus = "Save a supported model first"
             return
         }
-        connectionPolicy = policy
-        runtime.startEditor(configuration: savedConfiguration, policy: policy)
+        let applied = policy ?? editorPermissions
+        connectionPolicy = applied
+        runtime.startEditor(configuration: savedConfiguration, policy: applied)
+        prepareEditorShortcuts()
     }
 
     func save() {
         guard !editorLoadFailed, !isHardwareDiagnostic, !isLive || DeckSession.current().permits(.inspector) else { return }
+        editorLightingBatch.flush()
         if isLocalTrial {
             guard trialReady, DeckSession.current(localTrial: true) == .trialConsole,
                   LocalTrial.accepts(configuration) else { return }
@@ -439,9 +511,9 @@ final class AppModel: ObservableObject {
                     if trialReady {
                         guard let file = LocalTrial.workspace else { throw CocoaError(.fileWriteInvalidFileName) }
                         try file.save($0, to: configurationURL)
-                    } else {
-                        try store.save($0, to: configurationURL)
-                    }
+                    } else if isEditor {
+                        editorLayoutBytes = try store.saveEditor($0, previousBytes: editorLayoutBytes, to: configurationURL)
+                    } else { try store.save($0, to: configurationURL) }
                 }
             } else {
                 try store.save(configuration, to: configurationURL)
@@ -452,7 +524,10 @@ final class AppModel: ObservableObject {
             if isEditor {
                 if connectionRequested {
                     if changedModel { toggleConnection() }
-                    else { runtime.update(configuration: savedConfiguration) }
+                    else {
+                        runtime.update(configuration: savedConfiguration)
+                        prepareEditorShortcuts()
+                    }
                 }
                 return
             }

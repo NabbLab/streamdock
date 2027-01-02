@@ -4,13 +4,16 @@ import Yams
 public enum ConfigurationError: LocalizedError {
     case unsupportedFormat(String)
     case malformedLegacyTOML(String)
+    case editorChangedOnDisk
 
     public var errorDescription: String? {
         switch self {
         case let .unsupportedFormat(ext):
             "Unsupported configuration format: \(ext)"
-        case let .malformedLegacyTOML(message):
+        case .malformedLegacyTOML(let message):
             "Malformed legacy TOML: \(message)"
+        case .editorChangedOnDisk:
+            "The saved layout changed on disk. Reopen StreamDock before saving."
         }
     }
 }
@@ -39,6 +42,40 @@ public struct ConfigurationStore: Sendable {
     public func loadEditor(from url: URL) throws -> DeckConfiguration {
         do { return try load(from: url) }
         catch CocoaError.fileReadNoSuchFile { return .init() }
+    }
+
+    public func editorSnapshot(from url: URL) throws -> (layout: DeckConfiguration, bytes: Data?) {
+        let bytes = try editorBytes(at: url)
+        guard let bytes else { return (.init(), nil) }
+        guard let text = String(data: bytes, encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
+        return (try YAMLDecoder().decode(DeckConfiguration.self, from: text), bytes)
+    }
+
+    private func editorBytes(at url: URL) throws -> Data? {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else { throw ConfigurationError.editorChangedOnDisk }
+            return try Data(contentsOf: url)
+        } catch CocoaError.fileReadNoSuchFile { return nil }
+        catch CocoaError.fileNoSuchFile { return nil }
+    }
+
+    /// Write a lighting-only revision of the last applied layout. The caller
+    /// adopts both returned snapshots only after the atomic write succeeds.
+    public func saveEditorLighting(_ lighting: DeckSettings, applied: DeckConfiguration, draft: DeckConfiguration,
+                                   previousBytes: Data?, to url: URL) throws -> (applied: DeckConfiguration, draft: DeckConfiguration, bytes: Data) {
+        guard lighting.deviceModel == applied.settings.deviceModel else { throw ConfigurationError.editorChangedOnDisk }
+        var nextApplied = applied.upgraded()
+        var nextDraft = draft.upgraded()
+        nextApplied.settings.copyLighting(from: lighting)
+        nextDraft.settings.copyLighting(from: lighting)
+        let bytes = try saveEditor(nextApplied, previousBytes: previousBytes, to: url)
+        return (nextApplied, nextDraft, bytes)
+    }
+
+    public func saveEditor(_ layout: DeckConfiguration, previousBytes: Data?, to url: URL) throws -> Data {
+        guard try editorBytes(at: url) == previousBytes else { throw ConfigurationError.editorChangedOnDisk }
+        return try save(layout, to: url)
     }
 
     public static var legacyConfigurationURLs: [URL] {
@@ -75,7 +112,8 @@ public struct ConfigurationStore: Sendable {
         return (.init(), nil)
     }
 
-    public func save(_ configuration: DeckConfiguration, to url: URL) throws {
+    @discardableResult
+    public func save(_ configuration: DeckConfiguration, to url: URL) throws -> Data {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -86,6 +124,7 @@ public struct ConfigurationStore: Sendable {
             throw CocoaError(.fileWriteInapplicableStringEncoding)
         }
         try data.write(to: url, options: .atomic)
+        return data
     }
 }
 

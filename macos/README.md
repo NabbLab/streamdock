@@ -35,28 +35,30 @@ dispatch. If macOS does not report the undocumented lock field, the deck can
 display the saved layout but strict presses remain paused. Missing information
 never establishes unlock.
 
-**Connect with locked controls…** asks for consent for one connection and
-shows a warning while enabled. Anyone at the deck can navigate pages, sleep or
-wake the deck and adjust volume or mute, including while locked or when lock
-information is unavailable. All connection policies require affirmative Boolean console
-and login fields. The runtime polls access and checks at receipt and dispatch.
-Disconnect, removal, model changes, Mac sleep, quit or loss of required session
-evidence end access. Reconnect explicitly and confirm again for locked use.
-Consent is never saved.
+**Settings → Deck → Physical Deck Access** has two separate permissions,
+both off by default. **Allow built-in controls while locked** lets anyone at
+the deck navigate pages, sleep or wake the deck, and adjust volume or mute
+when the Mac is locked or unlock cannot be confirmed. **Allow Shortcuts while
+locked** separately lets anyone at the deck run locally assigned Shortcuts
+under those conditions. Shortcuts are mutable and may run scripts, launch apps,
+or access the network. Review them before confirming. Both permissions are
+remembered for the app location and macOS account, outside the layout. Neither
+can be enabled by import, an older trial layout, or enabling Startup.
 
-Neither option runs Shortcuts. To assign one, choose **Run Shortcut** in
-the inspector, click **Refresh Shortcuts** in a confirmed local console login,
-select a unique entry and save. Refresh manually after each launch. Missing
-or ambiguous entries are unavailable. Save keeps an opaque token in YAML
-and the selected UUID in local UserDefaults, scoped to the layout and key.
-Copied YAML alone cannot bind a Shortcut. On another Mac select it locally.
+Use the same **Connect / Disconnect** button regardless of permissions. Turn
+off either permission in Settings to revoke it without disconnecting. Queued
+presses from before the change are dropped; work already started cannot be
+undone. Attachment and physical actions require evidence of a local console
+login for the same account. Reconnect after removal, Mac sleep or loss of the
+local session. With Shortcuts allowed but built-ins paused, a sleeping deck still
+needs an authorized wake press before Shortcut buttons can run.
 
-**Connect with locked controls and Shortcuts…** adds physical Shortcut
-execution to locked controls for this connection only. Anyone at the dock
-can run assigned Shortcuts even while locked or when lock status is unknown.
-Shortcuts can run scripts, launch apps, access the network and change after
-selection. Review them before consenting. Disconnect prevents new launches
-but cannot undo work already started.
+To assign a Shortcut, choose **Run Shortcut** in the inspector, click
+**Refresh Shortcuts** in a confirmed local console login, select a unique entry
+and save. An authorized connection can also load the list for saved local
+assignments; presses are never replayed after loading. Save keeps an opaque
+token in YAML and the selected UUID in local preferences, scoped to the layout
+and key. Copied YAML cannot bind a Shortcut; select it locally on another Mac.
 
 Refresh only lists entries. The physical handler checks the saved selection
 against the current catalog and rechecks connection and console access
@@ -67,16 +69,23 @@ This is experimental and has not been validated on hardware for this workflow.
 
 ### Deck settings
 
-**Lighting Settings…** in the editor opens **Settings → Deck**. **LCD brightness** controls the button displays. **Perimeter Lighting** controls the M18’s effect, color and LED brightness independently. Both use the same layout draft; **Save Configuration** applies the changes to the saved layout.
+**Lighting Settings…** in the editor opens **Settings → Deck**. LCD and
+perimeter lighting save automatically to the applied layout and preview on a
+connected, awake deck. Rapid changes are coalesced. A sleeping deck picks up
+the latest saved lighting on wake. Lighting updates do not save or discard
+button drafts. **Save** and **Discard Changes** in the editor still control
+button assignments and layout settings such as Screen Off.
 
 The LCD value is a configured target (80% if unset), not hardware readback.
-If the LCD report is rejected during an editor save, StreamDock shows a warning
-and still attempts the layout redraw. A genuine disconnect or a failure of a
-required transport write still ends the editor connection.
+If the file changed externally or an atomic write fails, StreamDock reports
+the error and keeps the previous setting and file. If the deck rejects an
+optional lighting report, the saved setting remains and StreamDock shows a
+warning. A genuine disconnect or a failure of a required transport write
+still ends the editor connection.
 
 ### Launch at login
 
-On macOS 15+, after saving a supported layout in a standard copy installed in Applications (system-wide or personal), open **Settings → Startup → Launch at Login**. This is off by default. If macOS asks for approval, use **Open Login Items**. With both app consent and macOS approval, launch in the confirmed local console starts in the menu bar and requests a built-ins-only connection. Anyone at the deck can use those controls even while the Mac is locked. Shortcuts, commands and LAN control never start this way. To use Shortcuts, disconnect and explicitly choose the separate Shortcut connection option.
+On macOS 15+, after saving a supported layout in a standard copy installed in Applications (system-wide or personal), open **Settings → Startup → Launch at Login**. This is off by default. If macOS asks for approval, use **Open Login Items**. With both app consent and macOS approval, launch in the confirmed local console starts in the menu bar and requests a connection using the saved layout. The separate Deck permissions determine what physical presses can do; Startup itself grants no locked actions. The app does not run a Shortcut just by launching or connecting, and never enables direct commands or LAN control in this mode.
 
 Opening the app from Finder can also start in the menu bar while opted in. Use **Open Editor** in the menu bar to show the window. Turn off Launch at Login in StreamDock before moving or uninstalling the app; this revokes its consent before asking macOS to remove the login item. If a separate trial still owns the deck or has its own login item, keep only one controller active. Actual sign-in and USB behavior require a separate live validation.
 

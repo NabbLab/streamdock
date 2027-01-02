@@ -142,6 +142,7 @@ public final class ShortcutLibrary: ObservableObject {
     }
     @Published public private(set) var isLoading = false
     @Published public private(set) var failed = false
+    private var listGeneration = UUID()
 
     init(launch: @escaping Launch = { $0.launch(completion: $1) }) {
         self.launch = launch
@@ -158,6 +159,13 @@ public final class ShortcutLibrary: ObservableObject {
     }
 
     func releaseSelection() { busy = false }
+
+    func invalidateEditorEntries() {
+        listGeneration = UUID()
+        revision.withLock { $0 &+= 1 }
+        entries = nil
+        failed = false
+    }
 
     public func loadIfNeeded() {
         guard entries == nil else { return }
@@ -178,11 +186,12 @@ public final class ShortcutLibrary: ObservableObject {
         isLoading = true
         failed = false
         entries = nil
+        let generation = listGeneration
         launch(.list) { [self] data in
+            defer { isLoading = false; busy = false }
+            guard listGeneration == generation else { return }
             entries = data.flatMap(ShortcutEntry.parse)
             failed = entries == nil
-            isLoading = false
-            busy = false
         }
     }
 

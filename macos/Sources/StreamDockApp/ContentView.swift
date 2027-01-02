@@ -5,8 +5,6 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
 
-    @State private var confirmShortcuts = false
-    @State private var confirmLockedUse = false
     @State private var choosingLayout = false
     @State private var layoutPreview: LayoutImport.Preview?
 
@@ -24,33 +22,12 @@ struct ContentView: View {
                 .background(.yellow.opacity(0.12))
                 Divider()
             }
-            if model.isEditor {
-                if model.connectionPolicy == .localShortcuts {
-                    Label("Physical controls and Shortcuts enabled even while locked", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                } else if model.connectionPolicy == .localBuiltIns {
-                    Label("Physical controls enabled even while locked", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                } else if !model.connectionRequested {
-                    Button("Connect with locked controls and Shortcuts…") { confirmShortcuts = true }
-                        .disabled(model.editorLoadFailed || model.isDirty || model.profile == nil)
-                        .alert("Allow Shortcuts while locked?", isPresented: $confirmShortcuts) {
-                            Button("Allow for This Connection", role: .destructive) {
-                                model.toggleConnection(policy: .localShortcuts)
-                            }
-                            Button("Cancel", role: .cancel) {}
-                        } message: {
-                            Text("Anyone at the dock can use built-in controls and run assigned Shortcuts, even while locked or when lock status is unknown. Shortcuts can run scripts, launch apps, access the network and change after selection. Disconnect to revoke access.")
-                        }
-                    Button("Connect with locked controls…") { confirmLockedUse = true }
-                        .disabled(model.editorLoadFailed || model.isDirty || model.profile == nil)
-                        .alert("Allow physical controls while locked?", isPresented: $confirmLockedUse) {
-                            Button("Allow for This Connection") { model.toggleConnection(policy: .localBuiltIns) }
-                            Button("Cancel", role: .cancel) {}
-                        } message: {
-                            Text("Anyone at the deck can change pages, sleep or wake the deck, and change volume or mute even when this Mac is locked or lock status is unavailable. Disconnect to revoke access.")
-                        }
-                }
+            if model.connectionPolicy?.lockedShortcuts == true || model.connectionPolicy?.lockedBuiltIns == true {
+                let allowed = model.connectionPolicy?.lockedShortcuts == true
+                    ? (model.connectionPolicy?.lockedBuiltIns == true ? "Built-in controls and Shortcuts" : "Shortcuts")
+                    : "Built-in controls"
+                Label("\(allowed) allowed without unlock confirmation", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
             }
             HStack(spacing: 12) {
                 DeviceStatusPill(status: model.deviceStatus)
@@ -59,7 +36,7 @@ struct ContentView: View {
                         model.toggleConnection()
                     }
                     .disabled(!model.connectionRequested && (model.editorLoadFailed || model.isDirty || model.profile == nil))
-                    .help("Save changes before connecting. Only navigation, sleep and audio controls are available.")
+                    .help("Save changes before connecting. Choose physical action permissions in Settings → Deck.")
                 }
                 Spacer()
                 Toggle("Button press indicator", isOn: $model.configuration.settings.pressFlash)

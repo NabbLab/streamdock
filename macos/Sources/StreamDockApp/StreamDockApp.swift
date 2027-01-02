@@ -163,9 +163,10 @@ struct SettingsView: View {
             TabView(selection: $model.settingsPane) {
                 Form {
                     deckSections
+                    EditorPermissionSettings()
                     Section("Offline editor") {
                         Text(model.configurationURL.path).textSelection(.enabled)
-                        Text("Physical Shortcuts require separate consent each connection. Direct commands, scripts, app launches and phone controls are unavailable.")
+                        Text("Direct commands, scripts, app launches and phone controls are unavailable.")
                     }
                 }
                 .formStyle(.grouped)
@@ -194,14 +195,15 @@ struct SettingsView: View {
                         Slider(value: brightness, in: 0...100, step: 1)
                             .frame(width: 220)
                             .accessibilityLabel("LCD brightness")
-                            .accessibilityValue("\(model.configuration.settings.brightness)%")
-                        Text("\(model.configuration.settings.brightness)%")
+                            .accessibilityValue("\(lightingSettings.wrappedValue.brightness)%")
+                        Text("\(lightingSettings.wrappedValue.brightness)%")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .frame(width: 42, alignment: .trailing)
                     }
                 }
-                Text("Configured level, not a reading from the deck. Save Configuration applies changes.")
+                .disabled(model.editorLoadFailed || model.isHardwareDiagnostic || lightingSettings.wrappedValue.profile == nil)
+                Text(model.isEditor ? "Configured level, not device readback. Lighting saves automatically and updates the connected deck." : "Configured level, not a reading from the deck. Save Configuration applies changes.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Picker("Screen Off", selection: screenOffSelection) {
@@ -211,18 +213,30 @@ struct SettingsView: View {
                 }
                 .help("Turn the deck displays off after this much inactivity")
                 .accessibilityIdentifier("screen-off-picker")
+                if model.isEditor {
+                    Text("Screen Off is saved with the layout from the editor.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            if let profile = model.profile,
+            if let profile = lightingSettings.wrappedValue.profile,
                profile.supportsColor || profile.supportsReset || profile.supportsLEDBrightness {
                 Section("Perimeter Lighting") {
-                    LightingEditor(profile: profile, settings: $model.configuration.settings)
+                    LightingEditor(profile: profile, settings: lightingSettings)
                         .disabled(model.isHardwareDiagnostic || model.editorLoadFailed)
                 }
             }
-            Section {
-                Button("Save Configuration") { model.save() }
-                    .disabled(!model.isDirty || model.editorLoadFailed || model.isHardwareDiagnostic)
-                    .accessibilityIdentifier("settings-save-button")
+            if !model.isEditor {
+                Section {
+                    Button("Save Configuration") { model.save() }
+                        .disabled(!model.isDirty || model.editorLoadFailed || model.isHardwareDiagnostic)
+                        .accessibilityIdentifier("settings-save-button")
+                }
+            } else if let failure = model.lightingSaveError {
+                Text(failure).foregroundStyle(.red)
+            } else if model.connectionRequested && model.deviceStatus.contains("write failed") {
+                Text("Lighting was saved, but the deck rejected a write. \(model.deviceStatus)")
+                    .foregroundStyle(.orange)
             }
 
         }
@@ -285,13 +299,20 @@ struct SettingsView: View {
 
     private var brightness: Binding<Double> {
         Binding(
-            get: { Double(model.configuration.settings.brightness) },
+            get: { Double(lightingSettings.wrappedValue.brightness) },
             set: {
-                let brightness = Int($0)
-                guard model.configuration.settings.brightness != brightness else { return }
-                model.configuration.settings.brightness = brightness
+                var settings = lightingSettings.wrappedValue
+                settings.brightness = Int($0)
+                lightingSettings.wrappedValue = settings
             }
         )
+    }
+
+    private var lightingSettings: Binding<DeckSettings> {
+        if model.isEditor {
+            return Binding(get: { model.editorLightingSettings }, set: { model.stageEditorLighting($0) })
+        }
+        return $model.configuration.settings
     }
 
     private var screenOffSelection: Binding<Double?> {
@@ -349,6 +370,40 @@ struct SettingsView: View {
     }
 }
 
+private struct EditorPermissionSettings: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var confirmBuiltIns = false
+    @State private var confirmShortcuts = false
+
+    var body: some View {
+        Section("Physical Deck Access") {
+            Toggle("Allow built-in controls while locked", isOn: Binding(get: { model.editorPermissions.lockedBuiltIns }, set: {
+                if $0 { confirmBuiltIns = true }
+                else { model.changeEditorPermissions(builtIns: false) }
+            }))
+            .alert("Remember locked built-in access?", isPresented: $confirmBuiltIns) {
+                Button("Allow Built-in Controls") { model.changeEditorPermissions(builtIns: true) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Anyone at the deck can change pages, sleep or wake the deck, and change volume or mute while this Mac is locked or unlock cannot be confirmed. This setting is remembered on this Mac.")
+            }
+            Toggle("Allow Shortcuts while locked", isOn: Binding(get: { model.editorPermissions.lockedShortcuts }, set: {
+                if $0 { confirmShortcuts = true }
+                else { model.changeEditorPermissions(shortcuts: false) }
+            }))
+            .alert("Remember locked Shortcut access?", isPresented: $confirmShortcuts) {
+                Button("Allow Shortcuts", role: .destructive) { model.changeEditorPermissions(shortcuts: true) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Anyone at the deck can run locally assigned Shortcuts while this Mac is locked or unlock cannot be confirmed. Shortcuts can change after assignment and can run scripts, open apps or access the network. This setting is remembered on this Mac.")
+            }
+            Text("If StreamDock can’t confirm unlock, built-in presses pause unless allowed here. Shortcuts always require their own permission. Turn off either setting to revoke it without disconnecting.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 @available(macOS 15, *)
 struct EditorLogin: View {
     @EnvironmentObject private var model: AppModel
@@ -373,13 +428,14 @@ struct EditorLogin: View {
         return UserDefaults.standard.persistentDomain(forName: bundleID)?[key] as? String
     }
 
-    private static var eligibleConsole: Bool { DeckSession.current(localTrial: true) == .trialConsole }
+    private static var eligibleConsole: Bool { EditorPolicy.localBuiltIns.currentAccess() }
 
-    static func startupPolicy(environment: [String: String], hasSavedLayout: Bool) -> EditorPolicy? {
+    static func startupPolicy(environment: [String: String], hasSavedLayout: Bool, permissions: EditorPolicy) -> EditorPolicy? {
         guard let path = installedPath, saved == path else { return nil }
         return EditorLoginPolicy.connection(installedPath: path, consentPath: saved,
             serviceEnabled: SMAppService.mainApp.status == .enabled, hasSavedLayout: hasSavedLayout,
-            eligibleConsole: eligibleConsole, startupOverride: environment.keys.contains { $0.hasPrefix("STREAMDOCK_") })
+            eligibleConsole: eligibleConsole, startupOverride: environment.keys.contains { $0.hasPrefix("STREAMDOCK_") },
+            permissions: permissions)
     }
 
     private var pendingRemoval: String? { Self.installedPath.map { $0 + "/pending-removal" } }
@@ -394,7 +450,7 @@ struct EditorLogin: View {
         if optedIn && status != .enabled { return "Off in macOS. Turn this off before enabling it again." }
         if !optedIn && (record != nil || !available) { return "Check Login Items for an existing StreamDock entry." }
         if !optedIn && !model.canEnableLogin { return "Save a supported deck layout first." }
-        return "Starts in the menu bar and connects the saved deck. Anyone at the deck can use built-in controls, even while the Mac is locked. Shortcuts still require a separate connection."
+        return "Starts in the menu bar and connects the saved deck at a local login. Physical actions follow your separate Deck permissions."
     }
 
     var body: some View {

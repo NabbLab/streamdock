@@ -488,6 +488,17 @@ public struct DeckSettings: Codable, Equatable, Sendable {
         if case .solid = lighting { return }
         lighting = rememberedSolidLighting ?? .solid(DeckRGB(32, 32, 32))
     }
+
+    mutating func copyLighting(from source: Self) {
+        brightness = source.brightness
+        lighting = source.lighting
+        ledBrightness = source.ledBrightness
+        rememberedSolidLighting = source.rememberedSolidLighting
+    }
+
+    func samePerimeterLighting(as other: Self) -> Bool {
+        lighting == other.lighting && effectiveLEDBrightness == other.effectiveLEDBrightness
+    }
     public var pressFlash: Bool
     public var brightness: Int
     public var keepaliveSeconds: Double

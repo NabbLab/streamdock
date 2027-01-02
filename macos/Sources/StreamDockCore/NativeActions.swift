@@ -294,31 +294,80 @@ private func confirmedConsole(_ fields: [String: Any]) -> Bool {
 }
 
 public enum EditorPolicy: Sendable {
-    case strict, localBuiltIns, localShortcuts
+    case strict, localBuiltIns, localShortcutsOnly, localShortcuts
+
+    public init(lockedBuiltIns: Bool, lockedShortcuts: Bool) {
+        switch (lockedBuiltIns, lockedShortcuts) {
+        case (false, false): self = .strict
+        case (true, false): self = .localBuiltIns
+        case (false, true): self = .localShortcutsOnly
+        case (true, true): self = .localShortcuts
+        }
+    }
+
+    public var lockedBuiltIns: Bool { self == .localBuiltIns || self == .localShortcuts }
+    public var lockedShortcuts: Bool { self == .localShortcutsOnly || self == .localShortcuts }
 
     func allows(_ fields: [String: Any]) -> Bool {
         switch self {
         case .strict: DeckSession.classify(fields) == .unlocked
-        case .localBuiltIns, .localShortcuts: confirmedConsole(fields)
+        case .localBuiltIns, .localShortcutsOnly, .localShortcuts: confirmedConsole(fields)
         }
     }
 
-    func currentAccess() -> Bool {
-        allows(CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:])
+    public func currentAccess() -> Bool {
+        let fields = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
+        return allows(fields, userID: getuid()) && getuid() == geteuid()
+    }
+
+    func allows(_ fields: [String: Any], userID: uid_t) -> Bool {
+        guard let uid = fields[kCGSessionUserIDKey as String] as? NSNumber,
+              CFGetTypeID(uid) != CFBooleanGetTypeID(),
+              uid.compare(NSNumber(value: userID)) == .orderedSame else { return false }
+        return allows(fields)
     }
 
     func permitsPhysicalKey(_ key: KeyConfiguration?) -> Bool {
         guard let key else { return true }
-        return key.trigger.kind.isEditorBuiltIn || (self == .localShortcuts && key.trigger.kind == .shortcut)
+        return key.trigger.kind.isEditorBuiltIn || (lockedShortcuts && key.trigger.kind == .shortcut)
+    }
+}
+
+// Use only the app's persistent domain, never argument defaults or layout data.
+// Bind approvals to the canonical app location in the current account's domain.
+public struct EditorPermissionStore {
+    private let defaults: UserDefaults
+    private let domain: String
+    private let path: String
+    private let key = "EditorPhysicalPermissionsV1"
+
+    public init(defaults: UserDefaults = .standard, domain: String, path: String) {
+        self.defaults = defaults
+        self.domain = domain
+        self.path = path
+    }
+
+    public func load() -> EditorPolicy {
+        guard let record = defaults.persistentDomain(forName: domain)?[key] as? [String: Any],
+              record["path"] as? String == path,
+              let builtIns = sessionBit(record["builtIns"]), let shortcuts = sessionBit(record["shortcuts"])
+        else { return .strict }
+        return EditorPolicy(lockedBuiltIns: builtIns, lockedShortcuts: shortcuts)
+    }
+
+    public func save(_ policy: EditorPolicy) -> Bool {
+        if policy == .strict { defaults.removeObject(forKey: key) }
+        else { defaults.set(["path": path, "builtIns": policy.lockedBuiltIns, "shortcuts": policy.lockedShortcuts], forKey: key) }
+        return load() == policy
     }
 }
 
 public enum EditorLoginPolicy {
     public static func connection(installedPath: String?, consentPath: String?, serviceEnabled: Bool,
                                   hasSavedLayout: Bool, eligibleConsole: Bool,
-                                  startupOverride: Bool) -> EditorPolicy? {
+                                  startupOverride: Bool, permissions: EditorPolicy = .strict) -> EditorPolicy? {
         guard let installedPath, consentPath == installedPath, serviceEnabled,
               hasSavedLayout, eligibleConsole, !startupOverride else { return nil }
-        return .localBuiltIns
+        return permissions
     }
 }
