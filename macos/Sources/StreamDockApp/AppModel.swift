@@ -53,7 +53,7 @@ final class AppModel: ObservableObject {
     private let runtime = DeckRuntimeController()
     var editorCatalog: ShortcutLibrary { runtime.editorCatalog }
     let isEditor: Bool
-    private(set) var editorLoadFailed = false
+    @Published private(set) var editorLoadFailed = false
     @Published private(set) var connectionPolicy: EditorPolicy?
     var connectionRequested: Bool { connectionPolicy != nil }
     let isHardwareDiagnostic: Bool
@@ -357,6 +357,33 @@ final class AppModel: ObservableObject {
             selectedPosition = nil
         } else if selectedKey == nil || profile == nil {
             selectedPosition = nil
+        }
+    }
+
+    var canImportLayout: Bool { isEditor && !connectionRequested && !isDirty }
+
+    func previewLayout(_ source: URL) throws -> LayoutImport.Preview {
+        guard canImportLayout else { throw LayoutImport.ImportError.destinationChanged }
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        return try LayoutImport.prepare(source: source, destination: configurationURL)
+    }
+
+    func importLayout(_ preview: LayoutImport.Preview) {
+        guard canImportLayout else {
+            executionError = "Disconnect and save or discard your edits before importing a layout."
+            return
+        }
+        do {
+            try preview.commit()
+            configuration = preview.configuration
+            savedConfiguration = preview.configuration
+            selectedPageID = configuration.pages.first?.id
+            selectedPosition = nil
+            editorLoadFailed = false
+            deviceStatus = "Offline"
+        } catch {
+            executionError = error.localizedDescription
         }
     }
 

@@ -1,11 +1,14 @@
 import StreamDockCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
 
     @State private var confirmShortcuts = false
     @State private var confirmLockedUse = false
+    @State private var choosingLayout = false
+    @State private var layoutPreview: LayoutImport.Preview?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -87,11 +90,35 @@ struct ContentView: View {
             }
         }
         .toolbar {
+            if model.isEditor {
+                Button("Import Layout…", systemImage: "square.and.arrow.down") { choosingLayout = true }
+                    .disabled(!model.canImportLayout)
+                    .help("Disconnect and save or discard edits before importing a layout.")
+            }
             if !model.isLocalTrial && !model.isEditor {
                 Button("Secrets", systemImage: "key.horizontal") {
                     model.isShowingSecrets = true
                 }
                 .help("Manage encrypted environment secrets")
+            }
+        }
+        .fileImporter(isPresented: $choosingLayout, allowedContentTypes: [.yaml]) { result in
+            do {
+                layoutPreview = try model.previewLayout(result.get())
+            } catch CocoaError.userCancelled {
+                return
+            } catch let error as LayoutImport.ImportError {
+                model.executionError = error.localizedDescription
+            } catch {
+                model.executionError = "StreamDock couldn’t open the selected layout."
+            }
+        }
+        .sheet(item: $layoutPreview) { preview in
+            LayoutImportSheet(preview: preview) {
+                layoutPreview = nil
+            } confirm: {
+                layoutPreview = nil
+                model.importLayout(preview)
             }
         }
         .sheet(isPresented: $model.isShowingSecrets) {
@@ -127,6 +154,56 @@ struct ContentView: View {
         } message: {
             Text(model.executionError ?? "Unknown error")
         }
+    }
+}
+
+private struct LayoutImportSheet: View {
+    let preview: LayoutImport.Preview
+    let cancel: () -> Void
+    let confirm: () -> Void
+
+    var body: some View {
+        let pages = preview.configuration.pages
+        let buttons = pages.reduce(0) { $0 + $1.keys.count }
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Review Layout Import").font(.title2).bold().accessibilityAddTraits(.isHeader)
+            Text(preview.fileName).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            LabeledContent("Device", value: preview.configuration.settings.profile?.name ?? "Unsupported model")
+            LabeledContent("Pages", value: "\(pages.count)")
+            LabeledContent("Configured buttons", value: "\(buttons)")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(pages) { page in Text(page.name).lineLimit(1) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: pages.count > 4 ? 95 : CGFloat(pages.count * 22))
+            if preview.shortcutCount > 0 {
+                Text("Shortcut buttons to reassign: \(preview.shortcutCount)")
+            }
+            if preview.omittedActionCount > 0 {
+                Text("Unsupported actions removed: \(preview.omittedActionCount)")
+            }
+            if preview.omittedImageCount > 0 {
+                Text("External button images not imported: \(preview.omittedImageCount)")
+            }
+            Text(preview.replacesExisting
+                 ? "This replaces the editor layout and saves a backup. The original file is unchanged."
+                 : "The original file is unchanged.")
+            Text("StreamDock stays offline. Importing does not authorize actions or Shortcuts.")
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
+                if preview.replacesExisting {
+                    Button("Back Up and Replace", action: confirm).buttonStyle(.borderedProminent)
+                } else {
+                    Button("Import Layout", action: confirm).buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 480)
     }
 }
 

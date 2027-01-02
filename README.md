@@ -19,7 +19,7 @@ compatibility. A SwiftUI app is the primary editor and runtime; a userspace
 Development validation is on macOS (Apple Silicon). There is no supported
 install or distribution release yet.
 
-The ordinary editor starts offline and does not register at login. The separate [Debug hardware trial](docs/m18-phase-2.md#launch-at-login-and-rollback) has an opt-in **Launch at Login** setting; it is not a distribution feature.
+The ordinary editor starts offline and does not register at login. To bring an existing native StreamDock layout into the editor, choose **Import Layout…** while disconnected and review the selected YAML file before confirming. The separate [Debug hardware trial](docs/m18-phase-2.md#launch-at-login-and-rollback) has an opt-in **Launch at Login** setting; it is not a distribution feature.
 
 ## Highlights
 
@@ -72,7 +72,7 @@ locked. It requires a confirmed local console login and expires on disconnect.
 the dock run locally assigned Apple Shortcuts while locked. Shortcuts can
 run scripts, launch apps, access the network and change after selection.
 See the [native guide](macos/README.md) for manual refresh and consent.
-Ordinary mode has no legacy import or direct command execution.
+Ordinary mode never discovers or imports legacy configurations on launch and does not run direct commands. See [Import a layout](macos/README.md#import-a-layout) for the manual YAML migration.
 The [M18 trial](docs/m18-phase-2.md) is a separate, workspace-only workflow.
 Do not install an ad-hoc candidate over a working copy.
 

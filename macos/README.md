@@ -18,7 +18,16 @@ direct HID access are core product features and are not compatible with a normal
 Mac App Store sandbox.
 
 Ordinary launch opens an offline editor. Save writes the layout to
-`~/Library/Application Support/NabbLab StreamDock/editor.yaml`. It never imports legacy layouts. Release builds use a separate bundle identifier (`com.nabblab.StreamDock`) and reject developer mode overrides. Use a separate bundle location from any upstream install.
+`~/Library/Application Support/NabbLab StreamDock/editor.yaml`. It does not discover or import legacy layouts on launch. Release builds use a separate bundle identifier (`com.nabblab.StreamDock`) and reject developer mode overrides. Use a separate bundle location from any upstream install.
+
+### Import a layout
+
+With the editor disconnected and no unsaved changes, choose **Import Layout…** in the window toolbar. Select a `.yaml` or `.yml` file saved by the native editor or the older M18 trial, then review the device, pages and buttons before confirming. The import saves pages, button faces, built-in actions and lighting to the editor’s normal settings file; it leaves the selected file untouched. If an editor layout already exists, the app backs up the old YAML to a new `Layout Backup …` folder alongside `editor.yaml` before replacing it. The backup covers layout data, not local Shortcut bindings.
+
+The editor remains offline. External images, direct app launches, scripts and commands are not carried over. Shortcut buttons retain their faces but must be reassigned using the local picker and saved again. Import does not enable locked controls, Shortcuts, remote control or launch at login.
+
+### Connect the deck
+
 Select a supported model, save any changes and choose **Connect**. The device uses
 the last saved layout. **Connect** requires affirmative unlock at connection and
 on each physical press. The undocumented lock field can be absent. Missing
